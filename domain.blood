@@ -1,0 +1,406 @@
+namespace reliable_disbursement
+
+pub const MAX_IDENTIFIER_LEN: u64 = 64
+pub const MONEY_SCALE: u8 = 2
+/// Maximum value representable by PostgreSQL NUMERIC(18, 2): 9999999999999999.99
+pub const MAX_AMOUNT_STR: str = "9999999999999999.99"
+
+/// Valid processing lifecycle states for a disbursement operation.
+@derive(Copy, Eq, Show)
+pub enum DisbursementStatus {
+    Queued
+    Processing
+    Completed
+    Failed
+}
+
+pub fn DisbursementStatus.as_str(s: DisbursementStatus) -> str {
+    match s {
+        .Queued => "Queued"
+        .Processing => "Processing"
+        .Completed => "Completed"
+        .Failed => "Failed"
+    }
+}
+
+pub fn DisbursementStatus.parse(raw: str) -> Option<DisbursementStatus> {
+    if raw == "Queued" {
+        .Some(.Queued)
+    } else if raw == "Processing" {
+        .Some(.Processing)
+    } else if raw == "Completed" {
+        .Some(.Completed)
+    } else if raw == "Failed" {
+        .Some(.Failed)
+    } else {
+        .None
+    }
+}
+
+/// Persisted Disbursement domain entity.
+/// Invariant: (loan_application_number, tranche_id) uniquely identifies a business operation.
+/// Amount is an exact fixed-scale Decimal (NUMERIC(18, 2) in PostgreSQL), strictly > 0.
+@derive(Eq, Show)
+pub struct Disbursement {
+    pub id: str
+    pub loan_application_number: str
+    pub tranche_id: str
+    pub amount: decimal.Decimal
+    pub beneficiary_id: str
+    pub status: DisbursementStatus
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// Validated command to enqueue a new disbursement operation.
+@derive(Eq, Show)
+pub struct CreateCommand {
+    pub loan_application_number: str
+    pub tranche_id: str
+    pub amount: decimal.Decimal
+    pub beneficiary_id: str
+}
+
+/// Why a duplicate idempotency key collided with an existing record.
+@derive(Eq, Show)
+pub struct ConflictDetail {
+    pub existing_id: str
+    pub field: str
+    pub message: str
+}
+
+/// Outcome of the atomic create-or-get idempotent persistence operation.
+@derive(Eq, Show)
+pub enum CreateOutcome {
+    Created(Disbursement)
+    Existing(Disbursement)
+    Conflict(ConflictDetail)
+}
+
+/// Client-safe validation error detail.
+@derive(Eq, Show, std.Json)
+pub struct FieldError {
+    pub field: str
+    pub message: str
+}
+
+/// Uniform API error envelope returned on all 4xx / 5xx responses.
+/// Never contains stack traces, SQL queries, credentials, or internal driver errors.
+@derive(Eq, Show, std.Json)
+pub struct ErrorResponse {
+    pub code: str
+    pub message: str
+    pub status: u16
+    pub errors: Vec<FieldError> = []
+}
+
+/// Storage error boundary separating retryable/availability errors from internal faults.
+/// The inner message is for server-side structured logging only; never send it to clients.
+@derive(Eq, Show)
+pub enum StoreError {
+    Unavailable(str)
+    Internal(str)
+}
+
+/// Dependency-injection contract for disbursement persistence (analogous to IDisbursementRepository).
+pub service DisbursementStore {
+    fn create_or_get(move cmd: CreateCommand, id: str) -> CreateOutcome fails { StoreError }
+    fn get_by_id(id: str) -> Option<Disbursement> fails { StoreError }
+}
+
+/// Compares a validated incoming command against an existing persisted disbursement
+/// sharing the same idempotency key (loan_application_number, tranche_id).
+pub fn classify_duplicate(existing: Disbursement, cmd: CreateCommand) -> CreateOutcome {
+    if existing.amount.cmp(cmd.amount) != .Equal {
+        .Conflict(ConflictDetail {
+            existing_id: existing.id.clone()
+            field: "amount"
+            message: "A disbursement already exists for this loan application and tranche with a different amount."
+        })
+    } else if existing.beneficiary_id != cmd.beneficiary_id {
+        .Conflict(ConflictDetail {
+            existing_id: existing.id.clone()
+            field: "beneficiaryId"
+            message: "A disbursement already exists for this loan application and tranche with a different beneficiary."
+        })
+    } else {
+        .Existing(existing.clone())
+    }
+}
+
+/// Formats an exact decimal value with exactly 2 fractional digits (e.g. "1250.50").
+pub fn format_money(d: decimal.Decimal) -> str {
+    let buf: Vec<u8> = Vec.filled(decimal.Decimal.MAX_STR_LEN + 8, 0u8)
+    let slice = buf.items.slice_mut(0, buf.len())
+    let n = d.format_fixed_into(MONEY_SCALE, .HalfEven, mut slice) catch {
+        decimal.InvalidScale | std.Overflow => return d.to_str()
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed => d.to_str()
+    }
+}
+
+/// Serializes a Disbursement as canonical API JSON with exact decimal number formatting.
+pub fn encode_disbursement_json(d: Disbursement) -> str {
+    let status_url = "/api/disbursements/${d.id}"
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode(d.id))
+    out.push_str(",\"statusUrl\":")
+    out.push_str(std.json.encode(status_url))
+    out.push_str(",\"loanApplicationNumber\":")
+    out.push_str(std.json.encode(d.loan_application_number))
+    out.push_str(",\"trancheId\":")
+    out.push_str(std.json.encode(d.tranche_id))
+    out.push_str(",\"amount\":")
+    out.push_str(format_money(d.amount))
+    out.push_str(",\"beneficiaryId\":")
+    out.push_str(std.json.encode(d.beneficiary_id))
+    out.push_str(",\"status\":")
+    out.push_str(std.json.encode(d.status.as_str()))
+    out.push_str(",\"createdAt\":")
+    out.push_str(std.json.encode(d.created_at))
+    out.push_str(",\"updatedAt\":")
+    out.push_str(std.json.encode(d.updated_at))
+    out.push_str("}")
+    out.to_str() catch { std.Malformed => "{}" }
+}
+
+fn has_control_char(s: str) -> bool {
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+fn validate_identifier(field: str, raw: Option<str>, mut errors: Vec<FieldError>) -> str {
+    let .Some(value) = raw else {
+        errors.push(FieldError { field: field.clone(), message: "$field is required." })
+        return ""
+    }
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        errors.push(FieldError { field: field.clone(), message: "$field must not be empty or whitespace." })
+        return ""
+    }
+    if char_count(trimmed) > MAX_IDENTIFIER_LEN {
+        errors.push(FieldError { field: field.clone(), message: "$field must not exceed $MAX_IDENTIFIER_LEN characters." })
+        return ""
+    }
+    if has_control_char(trimmed) {
+        errors.push(FieldError { field: field.clone(), message: "$field must not contain control characters." })
+        return ""
+    }
+    trimmed
+}
+
+/// Parses an exact monetary amount strictly (> 0, <= NUMERIC(18,2), at most 2 decimal places)
+/// directly from raw decimal text or JSON number bytes — never passing through binary f64.
+pub fn parse_money_amount(raw: str) -> Result<decimal.Decimal, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("amount is required.")
+    }
+    let parsed = decimal.Decimal.parse_exact(trimmed) catch {
+        _ => return .Err("amount must be a valid decimal number.")
+    }
+    if parsed.is_negative() || parsed.is_zero() {
+        return .Err("amount must be greater than zero.")
+    }
+    let normalized = parsed.normalize()
+    if normalized.scale() > MONEY_SCALE {
+        return .Err("amount must have at most 2 decimal places.")
+    }
+    let rescaled = normalized.rescale_exact(MONEY_SCALE) catch {
+        _ => return .Err("amount must have at most 2 decimal places.")
+    }
+    let max_val = decimal.Decimal.parse_exact(MAX_AMOUNT_STR) catch {
+        _ => return .Err("amount validation configuration error.")
+    }
+    if rescaled.gt(max_val) {
+        return .Err("amount exceeds the maximum allowed value of $MAX_AMOUNT_STR.")
+    }
+    .Ok(rescaled)
+}
+
+/// Parses and validates a POST /api/disbursements JSON request body.
+/// Accepts `amount` as either a JSON number (e.g. 1000.50) or a decimal string (e.g. "1000.50"),
+/// decoding directly into exact decimal.Decimal without floating-point loss.
+pub fn parse_create_request(body: [u8]) -> Result<CreateCommand, Vec<FieldError>> {
+    if body.len() == 0 {
+        return .Err([FieldError { field: "body", message: "Request body is required and must be valid JSON." }])
+    }
+
+    let cur = std.json.Cursor.new(body)
+    let root_kind = cur.kind() catch {
+        std.json.Bad => return .Err([FieldError { field: "body", message: "Request body must be valid JSON." }])
+    }
+    if root_kind != .Object {
+        return .Err([FieldError { field: "body", message: "Request body must be a JSON object." }])
+    }
+
+    let loan_opt: Option<str> = .None
+    let tranche_opt: Option<str> = .None
+    let beneficiary_opt: Option<str> = .None
+    let amount_raw: Option<str> = .None
+    let errors: Vec<FieldError> = []
+    let saw_malformed = false
+
+    loop {
+        let next = cur.next_field() catch {
+            std.json.Bad => {
+                saw_malformed = true
+                break
+            }
+        }
+        let .Some(field) = next else { break }
+        if field.key_eq("loanApplicationNumber") {
+            let k = field.value.kind() catch { std.json.Bad => { saw_malformed = true; break } }
+            if k == .Str {
+                loan_opt = .Some(field.value.as_str() catch { std.json.Bad => { saw_malformed = true; break } })
+            } else if k == .Null {
+                loan_opt = .None
+            } else {
+                errors.push(FieldError { field: "loanApplicationNumber", message: "loanApplicationNumber must be a string." })
+            }
+        } else if field.key_eq("trancheId") {
+            let k = field.value.kind() catch { std.json.Bad => { saw_malformed = true; break } }
+            if k == .Str {
+                tranche_opt = .Some(field.value.as_str() catch { std.json.Bad => { saw_malformed = true; break } })
+            } else if k == .Null {
+                tranche_opt = .None
+            } else {
+                errors.push(FieldError { field: "trancheId", message: "trancheId must be a string." })
+            }
+        } else if field.key_eq("beneficiaryId") {
+            let k = field.value.kind() catch { std.json.Bad => { saw_malformed = true; break } }
+            if k == .Str {
+                beneficiary_opt = .Some(field.value.as_str() catch { std.json.Bad => { saw_malformed = true; break } })
+            } else if k == .Null {
+                beneficiary_opt = .None
+            } else {
+                errors.push(FieldError { field: "beneficiaryId", message: "beneficiaryId must be a string." })
+            }
+        } else if field.key_eq("amount") {
+            let k = field.value.kind() catch { std.json.Bad => { saw_malformed = true; break } }
+            if k == .Number {
+                let raw_bytes = field.value.raw() catch { std.json.Bad => { saw_malformed = true; break } }
+                let s = std.text.from_utf8_slice(raw_bytes) catch {
+                    std.Malformed => {
+                        errors.push(FieldError { field: "amount", message: "amount must be a valid decimal number." })
+                        continue
+                    }
+                }
+                amount_raw = .Some(s)
+            } else if k == .Str {
+                amount_raw = .Some(field.value.as_str() catch { std.json.Bad => { saw_malformed = true; break } })
+            } else if k == .Null {
+                amount_raw = .None
+            } else {
+                errors.push(FieldError { field: "amount", message: "amount must be a number or decimal string." })
+            }
+        }
+    }
+
+    if saw_malformed {
+        return .Err([FieldError { field: "body", message: "Request body contains malformed JSON." }])
+    }
+
+    let loan_application_number = validate_identifier("loanApplicationNumber", loan_opt, mut errors)
+    let tranche_id = validate_identifier("trancheId", tranche_opt, mut errors)
+    let beneficiary_id = validate_identifier("beneficiaryId", beneficiary_opt, mut errors)
+
+    let amount = decimal.Decimal.ZERO
+    match amount_raw {
+        .None => {
+            if !has_field_error(errors, "amount") {
+                errors.push(FieldError { field: "amount", message: "amount is required." })
+            }
+        }
+        .Some(raw) => {
+            match parse_money_amount(raw) {
+                .Ok(v) => { amount = v }
+                .Err(msg) => errors.push(FieldError { field: "amount", message: msg })
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return .Err(errors)
+    }
+
+    .Ok(CreateCommand {
+        loan_application_number
+        tranche_id
+        amount
+        beneficiary_id
+    })
+}
+
+fn has_field_error(errors: [FieldError], field: str) -> bool {
+    for e in errors {
+        if e.field == field {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates canonical lowercase/uppercase 36-char hyphenated UUID syntax (8-4-4-4-12).
+pub fn is_valid_uuid(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    let i: u64 = 0
+    while (i < 36) {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' {
+                return false
+            }
+        } else {
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !is_hex {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// Generates a cryptographically random RFC 4122 UUID v4 string.
+pub fn generate_uuid_v4() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    raw[6] = (raw[6] & 0x0fu8) | 0x40u8
+    raw[8] = (raw[8] & 0x3fu8) | 0x80u8
+    let out = std.bytes.Bytes.with_capacity(36)
+    let i: u64 = 0
+    while (i < 16) {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b = raw[i]
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed => "00000000-0000-4000-8000-000000000000" }
+}

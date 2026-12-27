@@ -1,0 +1,14 @@
+.blood/
+.env
+.env.local
+*.env
+!.env.example
+*.zip
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/reliable_disbursement

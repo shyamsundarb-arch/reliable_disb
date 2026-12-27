@@ -1,0 +1,120 @@
+namespace reliable_disbursement
+
+pub fn main() -> u8
+needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } {
+    let cfg = load_config() catch {
+        e => {
+            std.sys.Stdio.eprintln("configuration error (${e.key}): ${e.detail}")
+            return 1
+        }
+    }
+
+    let log_cfg = log.Stderr.Config {
+        format: cfg.log_format
+        min_level: cfg.log_level
+    }
+
+    provide { std.Log.Null, log.Stderr(log_cfg), std.tasks.PoolTasks } {
+        std.Log.info("starting reliable disbursement API", [
+            .Str("env", cfg.env.as_str()),
+            .Str("host", cfg.host),
+            .Uint("port", cfg.port.to_u64()),
+            .Str("db_host", cfg.pg.host),
+            .Uint("db_port", cfg.pg.port.to_u64()),
+            .Str("db_name", cfg.pg.database),
+            .Uint("pool_max", cfg.db_pool_max_size),
+            .Uint("workers", cfg.http_workers),
+        ])
+
+        if cfg.migrate_on_startup {
+            let applied = run_migrations(cfg.pg, cfg.migrations_dir) catch {
+                e => {
+                    let err_text = "$e"
+                    std.Log.warn("startup migration skipped due to database error (service will still start and retry per request)", [
+                        .Str("error", err_text)
+                    ])
+                    0
+                }
+            }
+            if applied > 0 {
+                std.Log.info("applied pending database migrations", [.Uint("count", applied)])
+            }
+        }
+
+        let bind_addr = match parse_ipv4_host_order(cfg.host) {
+            .Ok(addr) => addr
+            .Err(msg) => {
+                std.Log.error("invalid HOST configuration", [.Str("error", msg)])
+                return 1
+            }
+        }
+
+        let pool = PgPool.new(cfg.pg, cfg.db_pool_max_size) catch {
+            e => {
+                let err_text = "$e"
+                std.Log.error("failed to create database connection pool", [.Str("error", err_text)])
+                return 1
+            }
+        }
+        defer pool.close()
+
+        let listener = http.listen_on(bind_addr, cfg.port) catch {
+            e => {
+                let err_text = "$e"
+                std.Log.error("failed to bind HTTP listener", [.Str("host", cfg.host), .Uint("port", cfg.port.to_u64()), .Str("error", err_text)])
+                return 1
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+
+        let stop = std.sync.Atomic.new(false)
+        let sig_ready = std.sync.Atomic.new(false)
+
+        scope {
+            let sig_task = fork {
+                match try std.sys.Signals.open([.Int, .Term]) {
+                    .Err(e) => {
+                        let err_text = "$e"
+                        std.Log.warn("signal watcher unavailable; continuing without graceful SIGTERM handling", [.Str("error", err_text)])
+                        sig_ready.store(true, .Release)
+                    }
+                    .Ok(sigs) => {
+                        defer {
+                            let _ = try std.sys.Signals.close(move sigs)
+                        }
+                        sig_ready.store(true, .Release)
+                        while (!stop.load(.Acquire)) {
+                            let got = try std.sys.Signals.wait(sigs, .Some(100_000_000))
+                            match got {
+                                .Ok(.Some(_)) => {
+                                    std.Log.info("shutdown signal received; draining in-flight requests", [])
+                                    stop.store(true, .Release)
+                                    break
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            while (!sig_ready.load(.Acquire)) {
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            let srv_pool = pool.share()
+            serve_until(
+                listener,
+                stop,
+                srv_pool,
+                cfg.http_workers,
+                cfg.http_queue_capacity,
+                cfg.http_max_body_bytes,
+            )
+            srv_pool.release()
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move sig_task)
+        }
+
+        std.Log.info("reliable disbursement API stopped cleanly", [])
+        0
+    }
+}

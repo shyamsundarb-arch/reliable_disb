@@ -1,0 +1,171 @@
+namespace reliable_disbursement
+
+struct FakeStoreState {
+    rows: Map<str, Disbursement>
+    by_id: Map<str, Disbursement>
+    forced_error: Option<StoreError>
+}
+
+fn key_of(loan: str, tranche: str) -> str {
+    "$loan\u{0}$tranche"
+}
+
+layer FakeStore(state: std.sync.Shared<std.sync.Mutex<FakeStoreState>>): DisbursementStore {
+    fn create_or_get(move cmd: CreateCommand, id: str) -> CreateOutcome fails { StoreError } {
+        let res: Result<CreateOutcome, StoreError> = std.sync.Shared.with_mutex(state) { mut s =>
+            match s.forced_error {
+                .Some(e) => return .Err(e.clone())
+                .None => {}
+            }
+            let k = key_of(cmd.loan_application_number, cmd.tranche_id)
+            match s.rows.get_cloned(k) {
+                .Some(existing) => .Ok(classify_duplicate(existing, cmd))
+                .None => {
+                    let row = Disbursement {
+                        id: id.clone()
+                        loan_application_number: cmd.loan_application_number.clone()
+                        tranche_id: cmd.tranche_id.clone()
+                        amount: cmd.amount
+                        beneficiary_id: cmd.beneficiary_id.clone()
+                        status: .Queued
+                        created_at: "2026-12-26T17:00:00Z"
+                        updated_at: "2026-12-26T17:00:00Z"
+                    }
+                    s.rows.insert(k, row.clone())
+                    s.by_id.insert(id.clone(), row.clone())
+                    .Ok(.Created(row))
+                }
+            }
+        }
+        match res {
+            .Ok(o) => o
+            .Err(e) => fail e
+        }
+    }
+
+    fn get_by_id(id: str) -> Option<Disbursement> fails { StoreError } {
+        let res: Result<Option<Disbursement>, StoreError> = std.sync.Shared.with_mutex(state) { s =>
+            match s.forced_error {
+                .Some(e) => return .Err(e.clone())
+                .None => {}
+            }
+            .Ok(s.by_id.get_cloned(id))
+        }
+        match res {
+            .Ok(v) => v
+            .Err(e) => fail e
+        }
+    }
+}
+
+fn new_fake_store(forced_error: Option<StoreError> = .None) -> std.sync.Shared<std.sync.Mutex<FakeStoreState>> {
+    std.sync.Shared.new_mutex(FakeStoreState {
+        rows: Map.new()
+        by_id: Map.new()
+        forced_error: forced_error.clone()
+    })
+}
+
+fn body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(data) => data.clone()
+        .Bytes(data) => std.text.from_utf8_slice(data.view_of()) catch { std.Malformed => "<non-utf8 response body>" }
+        _ => ""
+    }
+}
+
+test "api creates returns 202, duplicate returns 200, conflict returns 409, get returns 200 and 404" {
+    let store = new_fake_store()
+    defer std.sync.Shared.release_mutex(move store)
+
+    provide { FakeStore(store), std.sys.Random.Live, std.Log.Null } {
+        let req1 = IncomingRequest {
+            method: .Post
+            target: "/api/disbursements"
+            body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-1\",\"trancheId\":\"T-1\",\"amount\":500.25,\"beneficiaryId\":\"BEN-1\"}")
+        }
+        let r1 = handle_api_request(req1)
+        assert r1.status == 202u16
+        let b1 = body_text(r1)
+        assert b1.contains("\"status\":\"Queued\"")
+        assert b1.contains("\"statusUrl\":\"/api/disbursements/")
+        assert b1.contains("\"amount\":500.25")
+        let loc = r1.header("Location") ?? ""
+        assert loc.starts_with("/api/disbursements/")
+
+        let r2 = handle_api_request(req1)
+        assert r2.status == 200u16
+        assert r2.header("Location") == .Some(loc.clone())
+
+        let diff_amt = IncomingRequest {
+            method: .Post
+            target: "/api/disbursements"
+            body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-1\",\"trancheId\":\"T-1\",\"amount\":999.99,\"beneficiaryId\":\"BEN-1\"}")
+        }
+        assert handle_api_request(diff_amt).status == 409u16
+
+        let diff_ben = IncomingRequest {
+            method: .Post
+            target: "/api/disbursements"
+            body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-1\",\"trancheId\":\"T-1\",\"amount\":500.25,\"beneficiaryId\":\"BEN-9\"}")
+        }
+        assert handle_api_request(diff_ben).status == 409u16
+
+        let get_ok = IncomingRequest { method: .Get, target: loc, body: [] }
+        assert handle_api_request(get_ok).status == 200u16
+
+        let get_missing = IncomingRequest {
+            method: .Get
+            target: "/api/disbursements/00000000-0000-4000-8000-000000000000"
+            body: []
+        }
+        assert handle_api_request(get_missing).status == 404u16
+
+        let get_bad_id = IncomingRequest {
+            method: .Get
+            target: "/api/disbursements/not-a-uuid"
+            body: []
+        }
+        assert handle_api_request(get_bad_id).status == 404u16
+
+        let bad_req = IncomingRequest {
+            method: .Post
+            target: "/api/disbursements"
+            body: std.bytes.of_str("{\"trancheId\":\"T-1\",\"amount\":-5,\"beneficiaryId\":\"BEN-1\"}")
+        }
+        assert handle_api_request(bad_req).status == 400u16
+    }
+}
+
+test "api maps database unavailable to 503 without leaking internal details" {
+    let store = new_fake_store(.Some(.Unavailable("password=supersecret host=10.0.0.9")))
+    defer std.sync.Shared.release_mutex(move store)
+
+    provide { FakeStore(store), std.sys.Random.Live, std.Log.Null } {
+        let req = IncomingRequest {
+            method: .Post
+            target: "/api/disbursements"
+            body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-1\",\"trancheId\":\"T-1\",\"amount\":50.00,\"beneficiaryId\":\"BEN-1\"}")
+        }
+        let resp = handle_api_request(req)
+        assert resp.status == 503u16
+        let body = body_text(resp)
+        assert body.contains("\"code\":\"database_unavailable\"")
+        assert !body.contains("supersecret")
+        assert !body.contains("10.0.0.9")
+    }
+}
+
+test "api returns 405 on unsupported method and 200 on health" {
+    let store = new_fake_store()
+    defer std.sync.Shared.release_mutex(move store)
+
+    provide { FakeStore(store), std.sys.Random.Live, std.Log.Null } {
+        let r_method = handle_api_request(IncomingRequest { method: .Delete, target: "/api/disbursements", body: [] })
+        assert r_method.status == 405u16
+        assert r_method.header("Allow") == .Some("POST")
+
+        let r_health = handle_api_request(IncomingRequest { method: .Get, target: "/health", body: [] })
+        assert r_health.status == 200u16
+    }
+}

@@ -1,0 +1,270 @@
+namespace reliable_disbursement
+
+/// Parses an IPv4 dotted-quad string into host-byte-order u32 (for `http.listen_on`).
+pub fn parse_ipv4_host_order(raw: str) -> Result<u32, str> {
+    let trimmed = raw.trim()
+    if trimmed == "localhost" {
+        return .Ok(http.LOOPBACK)
+    }
+    let parts = trimmed.split(".")
+    if parts.len() != 4 {
+        return .Err("HOST must be an IPv4 address or 'localhost'")
+    }
+    let acc: u32 = 0
+    let i: u64 = 0
+    while (i < 4) {
+        let octet = std.num.parse_u64(parts[i]) catch {
+            _ => return .Err("invalid IPv4 octet in HOST")
+        }
+        if octet > 255 {
+            return .Err("IPv4 octet out of range in HOST")
+        }
+        acc = (acc << 8) | octet.to_u32()
+        i += 1
+    }
+    .Ok(acc)
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while (i + 3 < buf.len()) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn read_http_request(
+    fd: std.os.Fd,
+    max_body: u64,
+) -> Option<Result<IncomingRequest, http.Response>>
+needs { std.sys.Net } {
+    let max_head: u64 = 16_384
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let head_end: u64 = 0
+
+    // Read until end of HTTP/1.x headers.
+    loop {
+        match find_header_end(rx.view_of()) {
+            .Some(end) => {
+                head_end = end
+                break
+            }
+            .None => {}
+        }
+        if rx.len() >= max_head {
+            return .Some(.Err(json_error(431, "headers_too_large", "Request headers exceed maximum allowed size.")))
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            std.sys.IoError => return .None
+        }
+        if n == 0 {
+            return .None
+        }
+    }
+
+    let limits = http.ConnLimits { max_head, max_headers: 64 }
+    let head = http.parse_head(rx.view_of(), head_end, limits) catch {
+        _ => return .Some(.Err(json_error(400, "malformed_http", "Malformed HTTP request.")))
+    }
+
+    if head.chunked {
+        return .Some(.Err(json_error(
+            411,
+            "chunked_unsupported",
+            "Chunked request bodies are not supported; please send Content-Length.",
+        )))
+    }
+
+    if head.content_length > max_body {
+        return .Some(.Err(json_error(
+            413,
+            "payload_too_large",
+            "Request body exceeds maximum allowed size of $max_body bytes.",
+        )))
+    }
+
+    let total_needed = head_end + head.content_length
+    while (rx.len() < total_needed) {
+        let remaining = total_needed - rx.len()
+        let chunk = if remaining < 4096 { remaining } else { 4096 }
+        let n = std.sys.Net.recv_upto(fd, mut rx, chunk) catch {
+            std.sys.IoError => return .None
+        }
+        if n == 0 {
+            return .Some(.Err(json_error(400, "incomplete_body", "Request body ended prematurely.")))
+        }
+    }
+
+    let view_bytes = rx.view_of()
+    let t_start = head.target.off.to_u64()
+    let t_end = t_start + head.target.len.to_u64()
+    if t_end > view_bytes.len() {
+        return .Some(.Err(json_error(400, "malformed_target", "Invalid HTTP request target.")))
+    }
+    let target = std.text.from_utf8_slice(view_bytes[t_start..t_end]) catch {
+        _ => return .Some(.Err(json_error(400, "malformed_target", "HTTP request target must be valid UTF-8.")))
+    }
+
+    let body: Vec<u8> = []
+    if head.content_length > 0 {
+        let i: u64 = 0
+        while (i < head.content_length) {
+            body.push(view_bytes[head_end + i])
+            i += 1
+        }
+    }
+
+    .Some(.Ok(IncomingRequest {
+        method: head.method
+        target
+        body
+    }))
+}
+
+fn write_http_response(
+    fd: std.os.Fd,
+    move resp: http.Response,
+) needs { std.sys.Net, std.sys.Clock, std.Log } {
+    let date_str = http.format_date(std.sys.Clock.wall())
+    let date_bytes = std.bytes.of_str(date_str)
+    let tx = std.bytes.Bytes.with_capacity(512)
+    http.write_response(mut tx, move resp, date_bytes.view_of(), true, .Full)
+    match (try std.sys.Net.send(fd, tx.view_of())) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let err_text = "$e"
+            std.Log.warn("failed to send HTTP response", [.Str("error", err_text)])
+        }
+    }
+}
+
+fn handle_connection(
+    move fd: std.os.Fd,
+    max_body: u64,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, DisbursementStore, std.Log } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    // Ensure blocking mode for straightforward bounded request/response I/O.
+    match (try std.sys.Net.set_nonblocking(fd, false)) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let err_text = "$e"
+            std.Log.warn("failed to set socket blocking mode", [.Str("error", err_text)])
+            return
+        }
+    }
+
+    let maybe_req = read_http_request(fd, max_body)
+    let .Some(parsed) = maybe_req else {
+        return
+    }
+    let resp = match parsed {
+        .Ok(req) => handle_api_request(req)
+        .Err(err_resp) => err_resp
+    }
+    write_http_response(fd, move resp)
+}
+
+/// Runs the multi-threaded HTTP/1.1 server until `stop` becomes true.
+/// Worker threads pull accepted sockets from a bounded queue and execute real
+/// PostgreSQL transactions concurrently without any in-memory idempotency lock.
+pub fn serve_until(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    pool: PgPool,
+    max_workers: u64,
+    queue_capacity: u64,
+    max_body_bytes: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.Log } {
+    match (try std.sys.Net.set_nonblocking(listener, true)) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let err_text = "$e"
+            std.Log.error("failed to set listener non-blocking", [.Str("error", err_text)])
+            return
+        }
+    }
+    let queue = std.sync.Channel.new<std.os.Fd>(queue_capacity)
+
+    let pool_shared = pool.shared_inner()
+    defer std.sync.Shared.release_mutex_with(move pool_shared) { move state =>
+        let PgPoolState { config: _, pool: pool_state } = state
+        let leftover = pool_state.into_idle()
+        std.Vec.drain_with(move leftover) { move conn => conn.close() }
+    }
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let w: u64 = 0
+        while (w < max_workers) {
+            let t = fork {
+                let worker_inner = pool_shared.share()
+                defer std.sync.Shared.release_mutex_with(move worker_inner) { move state =>
+                    let PgPoolState { config: _, pool: pool_state } = state
+                    let leftover = pool_state.into_idle()
+                    std.Vec.drain_with(move leftover) { move conn => conn.close() }
+                }
+                provide { DisbursementStore.Postgres(worker_inner) } {
+                    loop {
+                        let fd = queue.recv() catch {
+                            std.sync.ChannelClosed => break
+                        }
+                        handle_connection(move fd, max_body_bytes)
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+            w += 1
+        }
+
+        // Accept loop: exits promptly once `stop` is raised.
+        loop {
+            if stop.load(.Acquire) {
+                break
+            }
+            let accepted = try std.sys.Net.accept_nonblocking(listener)
+            match accepted {
+                .Ok(client_fd) => {
+                    match queue.try_send(move client_fd) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) => {
+                            let resp = json_error(503, "server_busy", "Server is at capacity. Please retry.")
+                            write_http_response(item, move resp)
+                            std.sys.Net.close_quiet(move item)
+                        }
+                        .Err(.Closed { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                            break
+                        }
+                    }
+                }
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+                .Err(e) => {
+                    if !stop.load(.Acquire) {
+                        let err_text = "$e"
+                        std.Log.error("listener accept error", [.Str("error", err_text)])
+                        std.sys.Clock.sleep(std.time.millis(10))
+                    }
+                }
+            }
+        }
+
+        // Signal workers to drain queued requests and exit cleanly.
+        std.sync.Channel.close(queue)
+        std.Vec.drain_with(move tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+
+    std.sync.Channel.close_drain(move queue) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}

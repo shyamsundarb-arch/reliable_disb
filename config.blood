@@ -1,0 +1,237 @@
+namespace reliable_disbursement
+
+/// Environment profile matching typical ASP.NET Core HostingEnvironment semantics.
+@derive(Copy, Eq, Show)
+pub enum AppEnv {
+    Development
+    Staging
+    Production
+    Test
+}
+
+pub fn AppEnv.parse(raw: str) -> AppEnv {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "production" || lower == "prod" {
+        .Production
+    } else if lower == "staging" || lower == "stage" {
+        .Staging
+    } else if lower == "test" || lower == "testing" {
+        .Test
+    } else {
+        .Development
+    }
+}
+
+pub fn AppEnv.as_str(env: AppEnv) -> str {
+    match env {
+        .Development => "development"
+        .Staging => "staging"
+        .Production => "production"
+        .Test => "test"
+    }
+}
+
+/// Long-lived application configuration loaded strictly from environment variables.
+/// Contains no hardcoded database credentials.
+@derive(Show)
+pub struct AppConfig {
+    pub env: AppEnv
+    pub host: str
+    pub port: u16
+    pub pg: pg.Config
+    pub db_pool_max_size: u64
+    pub http_workers: u64
+    pub http_queue_capacity: u64
+    pub http_max_body_bytes: u64
+    pub migrate_on_startup: bool
+    pub migrations_dir: str
+    pub log_level: std.log.Level
+    pub log_format: log.Stderr.Format
+}
+
+@derive(Show)
+pub struct ConfigError {
+    pub key: str
+    pub detail: str
+}
+
+fn parse_sslmode(raw: str) -> pg.SslMode fails { ConfigError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "" || lower == "disable" {
+        .Disable
+    } else if lower == "prefer" {
+        .Prefer
+    } else if lower == "require" {
+        .Require
+    } else if lower == "verify-full" || lower == "verifyfull" {
+        .VerifyFull
+    } else {
+        fail ConfigError { key: "PG_SSLMODE", detail: "expected disable, prefer, require, or verify-full" }
+    }
+}
+
+fn parse_bool_env(key: str, raw: str) -> bool fails { ConfigError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "true" || lower == "1" || lower == "yes" {
+        true
+    } else if lower == "false" || lower == "0" || lower == "no" {
+        false
+    } else {
+        fail ConfigError { key: key.clone(), detail: "expected true/false or 1/0" }
+    }
+}
+
+fn parse_u64_range(key: str, raw: str, lo: u64, hi: u64) -> u64 fails { ConfigError } {
+    let v = std.num.parse_u64(raw.trim()) catch {
+        _ => fail ConfigError { key: key.clone(), detail: "expected an unsigned integer" }
+    }
+    if v < lo || v > hi {
+        fail ConfigError { key: key.clone(), detail: "value must be between $lo and $hi" }
+    }
+    v
+}
+
+fn parse_log_level(raw: str, env: AppEnv) -> std.log.Level fails { ConfigError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "" {
+        match env {
+            .Production => .Info
+            _ => .Debug
+        }
+    } else if lower == "trace" {
+        .Trace
+    } else if lower == "debug" {
+        .Debug
+    } else if lower == "info" {
+        .Info
+    } else if lower == "warn" || lower == "warning" {
+        .Warn
+    } else if lower == "error" {
+        .Error
+    } else {
+        fail ConfigError { key: "LOG_LEVEL", detail: "expected trace, debug, info, warn, or error" }
+    }
+}
+
+fn parse_log_format(raw: str, env: AppEnv) -> log.Stderr.Format fails { ConfigError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "" {
+        match env {
+            .Production => .Json
+            _ => .Text
+        }
+    } else if lower == "json" {
+        .Json
+    } else if lower == "text" {
+        .Text
+    } else if lower == "pretty" {
+        .Pretty
+    } else if lower == "auto" {
+        .Auto
+    } else {
+        fail ConfigError { key: "LOG_FORMAT", detail: "expected json, text, pretty, or auto" }
+    }
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.trim().is_empty() { fallback } else { v.trim() }
+}
+
+fn require_env(name: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.trim().is_empty() {
+        fail ConfigError { key: name.clone(), detail: "required environment variable is not set" }
+    }
+    v
+}
+
+pub fn load_pg_config(connect_timeout_ms: u64) -> pg.Config needs { std.sys.Env } fails { ConfigError } {
+    let url = std.sys.Env.var("DATABASE_URL") ?? ""
+    if !url.trim().is_empty() {
+        let parsed = pg.Config.from_url(url.trim()) catch {
+            e => fail ConfigError { key: "DATABASE_URL", detail: "invalid PostgreSQL connection URL: $e" }
+        }
+        return pg.Config {
+            host: parsed.host
+            port: parsed.port
+            user: parsed.user
+            password: parsed.password
+            database: parsed.database
+            sslmode: parsed.sslmode
+            application_name: if parsed.application_name.is_empty() { "reliable_disbursement" } else { parsed.application_name }
+            options: parsed.options
+            connect_timeout_ms: connect_timeout_ms
+            max_cached_stmts: parsed.max_cached_stmts
+            max_queued_notifications: parsed.max_queued_notifications
+            max_queued_notices: parsed.max_queued_notices
+            max_pipeline_rx_bytes: parsed.max_pipeline_rx_bytes
+            prepare: parsed.prepare
+        }
+    }
+
+    let pg_host = require_env("PGHOST")?
+    let pg_port_raw = env_or("PGPORT", "5432")
+    let pg_port = parse_u64_range("PGPORT", pg_port_raw, 1, 65535)?.to_u16()
+    let pg_database = require_env("PGDATABASE")?
+    let pg_user = require_env("PGUSER")?
+    let pg_password = require_env("PGPASSWORD")?
+    let sslmode = parse_sslmode(env_or("PG_SSLMODE", "prefer"))?
+
+    let cfg = pg.Config {
+        host: pg_host.trim()
+        port: pg_port
+        user: pg_user.trim()
+        password: pg_password
+        database: pg_database.trim()
+        sslmode: sslmode
+        application_name: "reliable_disbursement"
+        connect_timeout_ms: connect_timeout_ms
+    }
+    pg.validate_config(cfg) catch {
+        e => fail ConfigError { key: "PG*", detail: "invalid PostgreSQL configuration: $e" }
+    }
+    cfg
+}
+
+pub fn load_config() -> AppConfig needs { std.sys.Env } fails { ConfigError } {
+    let env = AppEnv.parse(env_or("APP_ENV", "development"))
+    let host = env_or("HOST", "127.0.0.1")
+    let port = parse_u64_range("PORT", env_or("PORT", "8080"), 1, 65535)?.to_u16()
+    let connect_timeout_ms = parse_u64_range("DB_CONNECT_TIMEOUT_MS", env_or("DB_CONNECT_TIMEOUT_MS", "5000"), 100, 120_000)?
+    let pg_cfg = load_pg_config(connect_timeout_ms)?
+    let db_pool_max_size = parse_u64_range("DB_POOL_MAX_SIZE", env_or("DB_POOL_MAX_SIZE", "20"), 1, 200)?
+    let http_workers = parse_u64_range("HTTP_WORKERS", env_or("HTTP_WORKERS", "20"), 1, 128)?
+    let http_queue_capacity = parse_u64_range("HTTP_QUEUE_CAPACITY", env_or("HTTP_QUEUE_CAPACITY", "128"), 1, 4096)?
+    let http_max_body_bytes = parse_u64_range("HTTP_MAX_BODY_BYTES", env_or("HTTP_MAX_BODY_BYTES", "65536"), 256, 1_048_576)?
+
+    let default_migrate = match env {
+        .Production => false
+        _ => true
+    }
+    let migrate_raw = std.sys.Env.var("MIGRATE_ON_STARTUP") ?? ""
+    let migrate_on_startup = if migrate_raw.trim().is_empty() {
+        default_migrate
+    } else {
+        parse_bool_env("MIGRATE_ON_STARTUP", migrate_raw)?
+    }
+
+    let migrations_dir = env_or("MIGRATIONS_DIR", "migrations")
+    let log_level = parse_log_level(std.sys.Env.var("LOG_LEVEL") ?? "", env)?
+    let log_format = parse_log_format(std.sys.Env.var("LOG_FORMAT") ?? "", env)?
+
+    AppConfig {
+        env
+        host
+        port
+        pg: pg_cfg
+        db_pool_max_size
+        http_workers
+        http_queue_capacity
+        http_max_body_bytes
+        migrate_on_startup
+        migrations_dir
+        log_level
+        log_format
+    }
+}

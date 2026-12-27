@@ -1,0 +1,266 @@
+namespace reliable_disbursement
+
+/// Parsed incoming HTTP request passed to the pure/service-injected API handler.
+@derive(Show)
+pub struct IncomingRequest {
+    pub method: http.Method
+    pub target: str
+    pub body: Vec<u8>
+}
+
+fn json_error(status: u16, code: str, message: str, errors: Vec<FieldError> = []) -> http.Response {
+    http.Response.json(status, ErrorResponse { code: code.clone(), message: message.clone(), status, errors: errors.clone() })
+}
+
+fn json_disbursement(status: u16, d: Disbursement) -> http.Response {
+    let location = "/api/disbursements/${d.id}"
+    let body = encode_disbursement_json(d)
+    http.Response.text(status, move body)
+        .with_content_type("application/json")
+        .with_header("Location", location)
+}
+
+fn strip_query(target: str) -> str {
+    let q = target.find("?") catch { std.NotFound => return target.clone() }
+    target[0..q].clone()
+}
+
+fn ui_html() -> str {
+    """
+<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Reliable Disbursement API - Phase 1 Simulator</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;margin:24px;line-height:1.4;background:#f7f7f8;color:#1f2937}
+h1{margin:0 0 8px;font-size:24px}p{margin:0 0 16px;color:#4b5563}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.card{background:#fff;border:1px solid #d1d5db;border-radius:10px;padding:14px;box-shadow:0 1px 2px rgba(0,0,0,.04)}.card h2{margin:0 0 8px;font-size:16px}
+label{display:block;font-size:12px;margin:8px 0 4px;color:#374151}input{width:100%;box-sizing:border-box;padding:8px;border:1px solid #cbd5e1;border-radius:6px;font:inherit}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}button{padding:8px 10px;border:1px solid #9ca3af;background:#fff;border-radius:6px;cursor:pointer}
+button:hover{background:#f3f4f6}.primary{background:#111827;color:#fff;border-color:#111827}.primary:hover{background:#374151}
+pre{background:#111827;color:#e5e7eb;padding:12px;border-radius:8px;overflow:auto;font-size:12px;min-height:140px;white-space:pre-wrap}
+.muted{font-size:12px;color:#6b7280;margin-top:8px}code{background:#f3f4f6;padding:1px 4px;border-radius:4px}</style></head><body>
+<h1>Reliable Disbursement Processing API (Phase 1)</h1>
+<p>Interactive simulator for the Phase 1 checklist. Real requests hit this running Blood + PostgreSQL service.</p><div class='grid'>
+<div class='card'><h2>Create / Idempotency</h2>
+<label>Loan application number</label><input id='loan' value='LN-2026-0001'>
+<label>Tranche ID</label><input id='tranche' value='TR-01'>
+<label>Amount (exact decimal)</label><input id='amount' value='1250.50'>
+<label>Beneficiary ID</label><input id='beneficiary' value='BEN-42'>
+<div class='row'><button class='primary' onclick='createDisbursement()'>POST (expect 202 / 200)</button><button onclick='duplicateSame()'>Duplicate identical (expect 200)</button></div>
+<div class='row'><button onclick='conflictAmount()'>Same key, different amount (409)</button><button onclick='conflictBeneficiary()'>Same key, different beneficiary (409)</button></div>
+<div class='muted'>First POST returns <code>202</code>; same payload returns <code>200</code> with same ID.</div></div>
+<div class='card'><h2>Validation / Not Found</h2>
+<div class='row'><button onclick='missingLoan()'>Missing loanApplicationNumber (400)</button><button onclick='invalidAmount()'>Invalid amount = 0 (400)</button><button onclick='invalidDecimal()'>Invalid amount = 12.345 (400)</button></div>
+<label>Get by ID (unknown/non-existent)</label><input id='unknownId' value='00000000-0000-4000-8000-000000000000'>
+<div class='row'><button onclick='getUnknown()'>GET unknown ID (404)</button><button onclick='getLast()'>GET last created ID (200)</button></div>
+<label>Last created ID (restart check)</label><input id='lastId' placeholder='created id appears here'></div>
+<div class='card'><h2>Concurrency / Availability / Restart</h2>
+<label>Concurrent identical requests</label><input id='concurrency' value='20'>
+<div class='row'><button class='primary' onclick='concurrentBurst()'>Run concurrent POST burst</button></div>
+<div class='row'><button onclick='simulateDbUnavailable()'>Simulate DB unavailable (503)</button><button onclick='health()'>GET /health</button></div>
+<div class='muted'>DB unavailable calls <code>/api/simulate/db-unavailable</code> (safe simulation of the controlled 503 response contract; real DB-down is covered by integration tests).</div>
+<div class='muted'><strong>Restart check:</strong> create a record, copy its ID, restart the server process, then click &quot;GET last created ID&quot; &mdash; the same row should be returned.</div></div></div>
+<h2 style='margin-top:20px;font-size:16px;'>Response</h2><pre id='out'>Ready.</pre><script>
+let lastPayload=null;function show(title,obj){document.getElementById('out').textContent=title+String.fromCharCode(10)+(typeof obj==='string'?obj:JSON.stringify(obj,null,2));}
+function payload(overrides){const base={loanApplicationNumber:document.getElementById('loan').value,trancheId:document.getElementById('tranche').value,amount:Number(document.getElementById('amount').value),beneficiaryId:document.getElementById('beneficiary').value};return Object.assign(base,overrides||{});}
+async function send(method,path,body){const opts={method,headers:{}};if(body!==undefined){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}const res=await fetch(path,opts);const text=await res.text();let data;try{data=JSON.parse(text);}catch(e){data=text;}return {status:res.status,location:res.headers.get('Location'),body:data};}
+async function createDisbursement(){const body=payload();lastPayload=body;const r=await send('POST','/api/disbursements',body);if(r.body&&r.body.id)document.getElementById('lastId').value=r.body.id;show('POST /api/disbursements',r);}
+async function duplicateSame(){const body=lastPayload||payload();const r=await send('POST','/api/disbursements',body);show('Duplicate POST (same payload)',r);}
+async function conflictAmount(){const r=await send('POST','/api/disbursements',payload({amount:9999.99}));show('POST same key, different amount',r);}
+async function conflictBeneficiary(){const r=await send('POST','/api/disbursements',payload({beneficiaryId:'BEN-CONFLICT'}));show('POST same key, different beneficiary',r);}
+async function missingLoan(){const r=await send('POST','/api/disbursements',{trancheId:document.getElementById('tranche').value,amount:10.00,beneficiaryId:'BEN-1'});show('POST missing loanApplicationNumber',r);}
+async function invalidAmount(){const r=await send('POST','/api/disbursements',payload({amount:0}));show('POST invalid amount (0)',r);}
+async function invalidDecimal(){const body=payload();body.amount=12.345;const r=await send('POST','/api/disbursements',body);show('POST invalid amount (3 decimals)',r);}
+async function getUnknown(){const id=document.getElementById('unknownId').value;const r=await send('GET','/api/disbursements/'+encodeURIComponent(id));show('GET unknown ID',r);}
+async function getLast(){const id=document.getElementById('lastId').value.trim();if(!id){show('No last ID','Create a disbursement first or paste an ID.');return;}const r=await send('GET','/api/disbursements/'+encodeURIComponent(id));show('GET /api/disbursements/'+id,r);}
+async function concurrentBurst(){const n=Math.max(1,Number(document.getElementById('concurrency').value||20));const base={loanApplicationNumber:'LN-CONC-UI-'+Date.now(),trancheId:'TR-RACE-01',amount:777.77,beneficiaryId:'BEN-RACE'};const reqs=[];for(let i=0;i<n;i++)reqs.push(send('POST','/api/disbursements',base));const results=await Promise.all(reqs);const counts={};const ids={};for(const r of results){counts[r.status]=(counts[r.status]||0)+1;const id=r.body&&r.body.id;if(id)ids[id]=(ids[id]||0)+1;}show('Concurrent burst ('+n+' requests)',{payload:base,statusCounts:counts,distinctIds:ids,sample:results[0]});}
+async function simulateDbUnavailable(){const r=await send('POST','/api/simulate/db-unavailable',{simulate:true});show('Simulated DB unavailable',r);}
+async function health(){const r=await send('GET','/health');show('GET /health',r);}
+</script></body></html>
+"""
+}
+
+fn extract_disbursement_id(path: str) -> Option<str> {
+    let prefix = "/api/disbursements/"
+    if !path.starts_with(prefix) {
+        return .None
+    }
+    let tail = path[prefix.len()..path.len()].clone()
+    if tail.is_empty() || tail.contains("/") {
+        .None
+    } else {
+        .Some(tail)
+    }
+}
+
+/// Maps a StoreError to a safe, predictable HTTP response without leaking internals.
+fn store_error_response(err: StoreError) -> http.Response {
+    match err {
+        .Unavailable(_) => json_error(
+            503,
+            "database_unavailable",
+            "The disbursement store is temporarily unavailable. Please retry.",
+        )
+        .Internal(_) => json_error(
+            500,
+            "internal_error",
+            "An unexpected error occurred while processing the request.",
+        )
+    }
+}
+
+/// Pure, service-injected HTTP router and request handler for Phase 1.
+/// Uses Blood's `DisbursementStore`, `std.sys.Random`, and `std.Log` services
+/// so unit/API tests can substitute an in-memory layer without PostgreSQL or sockets.
+pub fn handle_api_request(
+    req: IncomingRequest,
+) -> http.Response
+needs { DisbursementStore, std.sys.Random, std.Log } {
+    let path = strip_query(req.target)
+
+    if path == "/api/disbursements" {
+        if req.method != .Post {
+            return json_error(405, "method_not_allowed", "Method not allowed. Supported: POST.")
+                .with_header("Allow", "POST")
+        }
+        return handle_create(req.body.view_of())
+    }
+
+    if path.starts_with("/api/disbursements/") {
+        let .Some(id) = extract_disbursement_id(path) else {
+            return json_error(404, "not_found", "The requested resource was not found.")
+        }
+        if req.method != .Get {
+            return json_error(405, "method_not_allowed", "Method not allowed. Supported: GET.")
+                .with_header("Allow", "GET")
+        }
+        return handle_get_by_id(id)
+    }
+
+    if path == "/health" {
+        if req.method != .Get {
+            return json_error(405, "method_not_allowed", "Method not allowed. Supported: GET.")
+                .with_header("Allow", "GET")
+        }
+        return http.Response.text(200, "{\"status\":\"ok\"}").with_content_type("application/json")
+    }
+
+    if path == "/" || path == "/ui" {
+        if req.method != .Get {
+            return json_error(405, "method_not_allowed", "Method not allowed. Supported: GET.")
+                .with_header("Allow", "GET")
+        }
+        return http.Response.text(200, ui_html()).with_content_type("text/html; charset=utf-8")
+    }
+
+    if path == "/api/simulate/db-unavailable" {
+        if req.method != .Post {
+            return json_error(405, "method_not_allowed", "Method not allowed. Supported: POST.")
+                .with_header("Allow", "POST")
+        }
+        std.Log.warn("simulated database unavailable response requested", [.Str("path", path)])
+        return json_error(
+            503,
+            "database_unavailable",
+            "Simulated: the disbursement store is temporarily unavailable. Please retry.",
+        )
+    }
+
+    json_error(404, "not_found", "The requested resource was not found.")
+}
+
+fn handle_create(
+    body: [u8],
+) -> http.Response
+needs { DisbursementStore, std.sys.Random, std.Log } {
+    let cmd = match parse_create_request(body) {
+        .Ok(c) => c
+        .Err(errs) => {
+            std.Log.info("disbursement request validation failed", [.Uint("error_count", errs.len())])
+            return json_error(
+                400,
+                "validation_failed",
+                "One or more validation errors occurred.",
+                errs,
+            )
+        }
+    }
+
+    let loan = cmd.loan_application_number.clone()
+    let tranche = cmd.tranche_id.clone()
+
+    let new_id = generate_uuid_v4() catch {
+        e => {
+            let err_text = "$e"
+            std.Log.error("failed to generate operation UUID", [.Str("error", err_text)])
+            return json_error(500, "internal_error", "An unexpected error occurred while processing the request.")
+        }
+    }
+
+    let outcome = DisbursementStore.create_or_get(move cmd, new_id) catch {
+        err => {
+            let err_text = "$err"
+            std.Log.error("failed to persist disbursement", [
+                .Str("loan_application_number", loan),
+                .Str("tranche_id", tranche),
+                .Str("detail", err_text),
+            ])
+            return store_error_response(err)
+        }
+    }
+
+    match outcome {
+        .Created(d) => {
+            std.Log.info("disbursement queued", [
+                .Str("operation_id", d.id),
+                .Str("loan_application_number", d.loan_application_number),
+                .Str("tranche_id", d.tranche_id),
+                .Str("status", d.status.as_str()),
+            ])
+            json_disbursement(202, d)
+        }
+        .Existing(d) => {
+            std.Log.info("duplicate idempotent disbursement request returned existing operation", [
+                .Str("operation_id", d.id),
+                .Str("loan_application_number", d.loan_application_number),
+                .Str("tranche_id", d.tranche_id),
+            ])
+            json_disbursement(200, d)
+        }
+        .Conflict(detail) => {
+            std.Log.warn("conflicting disbursement request rejected", [
+                .Str("existing_operation_id", detail.existing_id),
+                .Str("loan_application_number", loan),
+                .Str("tranche_id", tranche),
+                .Str("conflict_field", detail.field),
+            ])
+            json_error(409, "idempotency_conflict", detail.message, [
+                FieldError { field: detail.field.clone(), message: detail.message.clone() }
+            ])
+        }
+    }
+}
+
+fn handle_get_by_id(
+    id: str,
+) -> http.Response
+needs { DisbursementStore, std.Log } {
+    // Non-UUID strings can never match a persisted UUID primary key.
+    if !is_valid_uuid(id) {
+        return json_error(404, "not_found", "Disbursement operation was not found.")
+    }
+
+    let maybe_d = DisbursementStore.get_by_id(id) catch {
+        err => {
+            let err_text = "$err"
+            std.Log.error("failed to retrieve disbursement", [
+                .Str("operation_id", id),
+                .Str("detail", err_text),
+            ])
+            return store_error_response(err)
+        }
+    }
+
+    match maybe_d {
+        .Some(d) => json_disbursement(200, d)
+        .None => json_error(404, "not_found", "Disbursement operation was not found.")
+    }
+}

@@ -1,0 +1,483 @@
+namespace reliable_disbursement
+
+const MIGRATION_ADVISORY_LOCK_ID: i64 = 847_291_034
+
+const SQL_INSERT_DISBURSEMENT: str =
+    "INSERT INTO disbursements (id, loan_application_number, tranche_id, amount, beneficiary_id, status, created_at, updated_at) VALUES ($1::uuid, $2, $3, $4::numeric(18,2), $5, $6, NOW(), NOW()) RETURNING id::text, loan_application_number, tranche_id, amount::text, beneficiary_id, status, created_at::text, updated_at::text"
+
+const SQL_SELECT_BY_KEY: str =
+    "SELECT id::text, loan_application_number, tranche_id, amount::text, beneficiary_id, status, created_at::text, updated_at::text FROM disbursements WHERE loan_application_number = $1 AND tranche_id = $2"
+
+const SQL_SELECT_BY_ID: str =
+    "SELECT id::text, loan_application_number, tranche_id, amount::text, beneficiary_id, status, created_at::text, updated_at::text FROM disbursements WHERE id = $1::uuid"
+
+/// Internal state guarded by the pool's metadata mutex (never held across I/O).
+pub linear struct PgPoolState {
+    config: pg.Config
+    pool: pool.Pool<pg.Conn>
+}
+
+/// Bounded, thread-safe PostgreSQL connection pool.
+/// The internal mutex guards only pool metadata (acquire/release), NEVER TCP I/O or SQL execution.
+pub linear struct PgPool {
+    inner: std.sync.Shared<std.sync.Mutex<PgPoolState>>
+}
+
+pub fn PgPool.new(config: pg.Config, max_size: u64) -> PgPool fails { pool.Error } {
+    let p = pool.Pool.new<pg.Conn>(pool.Config {
+        max_size
+        min_idle: 0
+        idle_ttl_ns: 60_000_000_000
+        max_lifetime_ns: 1_800_000_000_000
+        max_keys: 0
+    })?
+    PgPool {
+        inner: std.sync.Shared.new_mutex(PgPoolState { config: config.clone(), pool: move p })
+    }
+}
+
+pub fn PgPool.shared_inner(p: PgPool) -> std.sync.Shared<std.sync.Mutex<PgPoolState>> {
+    p.inner.share()
+}
+
+pub fn PgPool.share(p: PgPool) -> PgPool {
+    PgPool {
+        inner: p.inner.share()
+    }
+}
+
+/// Releases a cloned pool handle without closing idle connections still used by sibling workers.
+pub fn PgPool.release(move p: PgPool) needs { std.sys.Net, std.sys.Poll } {
+    let PgPool { inner } = p
+    std.sync.Shared.release_mutex_with(move inner) { move state =>
+        let PgPoolState { config: _, pool: pool_state } = state
+        let leftover = pool_state.into_idle()
+        std.Vec.drain_with(move leftover) { move conn => conn.close() }
+    }
+}
+
+/// Marks the pool closed, closes all idle connections, and releases the handle.
+pub fn PgPool.close(move p: PgPool) needs { std.sys.Net, std.sys.Poll } {
+    let PgPool { inner } = p
+    let idle: Vec<pg.Conn> = std.sync.Shared.with_mutex(inner) { mut state =>
+        state.pool.close()
+    }
+    std.Vec.drain_with(move idle) { move conn => conn.close() }
+    std.sync.Shared.release_mutex_with(move inner) { move state =>
+        let PgPoolState { config: _, pool: pool_state } = state
+        let leftover = pool_state.into_idle()
+        std.Vec.drain_with(move leftover) { move conn => conn.close() }
+    }
+}
+
+fn acquire_conn(
+    p: PgPool,
+) -> (pg.Conn, pool.LeaseTicket)
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+fails { StoreError } {
+    let (cfg, timeout_ms) = std.sync.Shared.with_mutex(p.inner) { state =>
+        let t = if state.config.connect_timeout_ms > 0 { state.config.connect_timeout_ms } else { 5000 }
+        (state.config.clone(), t)
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let outcome = std.sync.Shared.with_mutex(p.inner) { mut state =>
+            try state.pool.acquire(now_ns)
+        }
+        match outcome {
+            .Ok(.Reused { value, ticket }) => {
+                if value.is_closed() || value.tx_status() != .Idle {
+                    // Replace stale connection cleanly outside the mutex.
+                    value.close()
+                    let fresh = pg.connect(cfg) catch {
+                        e => {
+                            std.sync.Shared.with_mutex(p.inner) { mut state =>
+                                state.pool.discard(move ticket)
+                            }
+                            fail classify_pg_error(e)
+                        }
+                    }
+                    return (move fresh, move ticket)
+                }
+                return (move value, move ticket)
+            }
+            .Ok(.Create { ticket }) => {
+                let conn = pg.connect(cfg) catch {
+                    e => {
+                        std.sync.Shared.with_mutex(p.inner) { mut state =>
+                            state.pool.discard(move ticket)
+                        }
+                        fail classify_pg_error(e)
+                    }
+                }
+                return (move conn, move ticket)
+            }
+            .Err(.Full) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    fail StoreError.Unavailable("database connection pool exhausted")
+                }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            .Err(e) => {
+                fail StoreError.Unavailable("database connection pool unavailable: $e")
+            }
+        }
+    }
+}
+
+fn release_conn(
+    p: PgPool,
+    move ticket: pool.LeaseTicket,
+    move conn: pg.Conn,
+    healthy: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let usable = healthy && !conn.is_closed() && conn.tx_status() == .Idle
+    let evicted = std.sync.Shared.with_mutex(p.inner) { mut state =>
+        state.pool.release_if_healthy(move ticket, move conn, usable, now_ns)
+    }
+    match evicted {
+        .Some(stale) => stale.close()
+        .None => {}
+    }
+}
+
+fn classify_pg_error(e: pg.Error) -> StoreError {
+    match e {
+        .Io(msg) => .Unavailable("postgres I/O error: $msg")
+        .Closed => .Unavailable("postgres connection closed")
+        .Auth(msg) => .Unavailable("postgres auth error: $msg")
+        .Tls(msg) => .Unavailable("postgres TLS error: $msg")
+        .Config(msg) => .Internal("postgres config error: $msg")
+        .Protocol(msg) => .Internal("postgres protocol error: $msg")
+        .Codec(msg) => .Internal("postgres codec error: $msg")
+        .Unsupported(msg) => .Internal("postgres unsupported: $msg")
+        .Server(se) => {
+            if se.code.starts_with("08") || se.code.starts_with("57P") || se.code == "53300" {
+                .Unavailable("postgres server unavailable (SQLSTATE ${se.code}): ${se.message}")
+            } else {
+                .Internal("postgres server error (SQLSTATE ${se.code}): ${se.message}")
+            }
+        }
+    }
+}
+
+fn cell_text(row: [Option<Vec<u8>>], idx: u64, col_name: str) -> str fails { StoreError } {
+    if idx >= row.len() {
+        fail StoreError.Internal("missing column '$col_name' in query result")
+    }
+    let .Some(bytes) = row[idx] else {
+        fail StoreError.Internal("unexpected NULL in column '$col_name'")
+    }
+    std.text.from_utf8_slice(bytes.view_of()) catch {
+        _ => fail StoreError.Internal("invalid UTF-8 in column '$col_name'")
+    }
+}
+
+fn decode_disbursement_row(row: [Option<Vec<u8>>]) -> Disbursement fails { StoreError } {
+    let id = cell_text(row, 0, "id")?
+    let loan_application_number = cell_text(row, 1, "loan_application_number")?
+    let tranche_id = cell_text(row, 2, "tranche_id")?
+    let amount_str = cell_text(row, 3, "amount")?
+    let beneficiary_id = cell_text(row, 4, "beneficiary_id")?
+    let status_str = cell_text(row, 5, "status")?
+    let created_at = cell_text(row, 6, "created_at")?
+    let updated_at = cell_text(row, 7, "updated_at")?
+
+    let amount = decimal.Decimal.parse_exact(amount_str) catch {
+        _ => fail StoreError.Internal("invalid decimal stored in amount column")
+    }
+    let .Some(status) = DisbursementStatus.parse(status_str) else {
+        fail StoreError.Internal("invalid status '$status_str' stored in database")
+    }
+
+    let created_iso = pg_ts_to_iso(created_at)
+    let updated_iso = pg_ts_to_iso(updated_at)
+
+    Disbursement {
+        id
+        loan_application_number
+        tranche_id
+        amount
+        beneficiary_id
+        status
+        created_at: created_iso
+        updated_at: updated_iso
+    }
+}
+
+fn pg_ts_to_iso(raw: str) -> str {
+    let parsed = pg.Timestamptz.parse(raw) catch {
+        pg.Error.Io(_) | pg.Error.Config(_) | pg.Error.Protocol(_) | pg.Error.Auth(_)
+        | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Closed
+        | pg.Error.Unsupported(_) => return raw.clone()
+    }
+    let ts = parsed.to_timestamp() catch {
+        pg.Error.Io(_) | pg.Error.Config(_) | pg.Error.Protocol(_) | pg.Error.Auth(_)
+        | pg.Error.Tls(_) | pg.Error.Server(_) | pg.Error.Codec(_) | pg.Error.Closed
+        | pg.Error.Unsupported(_) => return raw.clone()
+    }
+    std.time.format_rfc3339(ts)
+}
+
+fn rollback_quiet(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let res = try conn.simple_query("ROLLBACK")
+    match res {
+        .Ok(_) => conn.tx_status() == .Idle
+        .Err(_) => false
+    }
+}
+
+/// Inserts a new disbursement inside an explicit transaction.
+/// Relies strictly on PostgreSQL's UNIQUE (loan_application_number, tranche_id) constraint
+/// — no in-memory lock coordinates concurrent callers.
+pub fn pg_create_or_get(
+    p: PgPool,
+    move cmd: CreateCommand,
+    id: str,
+) -> CreateOutcome
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+fails { StoreError } {
+    let (conn, ticket) = acquire_conn(p)?
+    let healthy = true
+    defer release_conn(p, move ticket, move conn, healthy)
+
+    let amount_str = format_money(cmd.amount)
+    let attempt: u64 = 0
+
+    while (attempt < 2) {
+        attempt += 1
+
+        let begin_res = try conn.simple_query("BEGIN")
+        match begin_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                healthy = false
+                let err = classify_pg_error(e)
+                let err_text = "$err"
+                std.Log.error("failed to begin transaction", [.Str("error", err_text)])
+                fail err
+            }
+        }
+
+        let params: Vec<pg.Param> = [
+            pg.Param.text(id)
+            pg.Param.text(cmd.loan_application_number)
+            pg.Param.text(cmd.tranche_id)
+            pg.Param.text(amount_str)
+            pg.Param.text(cmd.beneficiary_id)
+            pg.Param.text(DisbursementStatus.Queued.as_str())
+        ]
+
+        let insert_res = try conn.query(SQL_INSERT_DISBURSEMENT, params.view_of(), 1, .Auto)
+        match insert_res {
+            .Ok(qr) => {
+                let commit_res = try conn.simple_query("COMMIT")
+                match commit_res {
+                    .Ok(_) => {
+                        if qr.rows.is_empty() {
+                            fail StoreError.Internal("INSERT RETURNING returned no rows")
+                        }
+                        let row = decode_disbursement_row(qr.rows[0].view_of())?
+                        return .Created(row)
+                    }
+                    .Err(e) => {
+                        healthy = false
+                        let err = classify_pg_error(e)
+                        let err_text = "$err"
+                        std.Log.error("failed to commit disbursement transaction", [.Str("error", err_text)])
+                        fail err
+                    }
+                }
+            }
+            .Err(pg.Error.Server(se)) => {
+                let rb_ok = rollback_quiet(mut conn)
+                if !rb_ok {
+                    healthy = false
+                }
+                if se.is_unique() && (se.constraint.is_empty() || se.constraint == "uq_disbursements_loan_tranche") {
+                    if !rb_ok {
+                        fail StoreError.Unavailable("database connection lost after unique conflict")
+                    }
+                    let sel_params: Vec<pg.Param> = [
+                        pg.Param.text(cmd.loan_application_number)
+                        pg.Param.text(cmd.tranche_id)
+                    ]
+                    let existing_res = try conn.query(SQL_SELECT_BY_KEY, sel_params.view_of(), 2, .Auto)
+                    match existing_res {
+                        .Ok(eqr) => {
+                            if eqr.rows.is_empty() {
+                                // Extremely unlikely concurrent delete between conflict and read; retry once.
+                                std.Log.warn("unique conflict row vanished before re-read; retrying", [])
+                                continue
+                            }
+                            let existing = decode_disbursement_row(eqr.rows[0].view_of())?
+                            return classify_duplicate(existing, cmd)
+                        }
+                        .Err(e2) => {
+                            healthy = false
+                            let err = classify_pg_error(e2)
+                            let err_text = "$err"
+                            std.Log.error("failed to fetch existing disbursement after unique conflict", [.Str("error", err_text)])
+                            fail err
+                        }
+                    }
+                } else {
+                    let err = classify_pg_error(.Server(se))
+                    let err_text = "$err"
+                    std.Log.error("disbursement insert failed", [.Str("error", err_text)])
+                    fail err
+                }
+            }
+            .Err(e) => {
+                healthy = false
+                let err = classify_pg_error(e)
+                let err_text = "$err"
+                std.Log.error("disbursement insert transport failure", [.Str("error", err_text)])
+                fail err
+            }
+        }
+    }
+
+    fail StoreError.Internal("unable to resolve disbursement uniqueness conflict after retry")
+}
+
+/// Reads a disbursement operation by its UUID identifier.
+pub fn pg_get_by_id(
+    p: PgPool,
+    id: str,
+) -> Option<Disbursement>
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+fails { StoreError } {
+    let (conn, ticket) = acquire_conn(p)?
+    let healthy = true
+    defer release_conn(p, move ticket, move conn, healthy)
+
+    let params: Vec<pg.Param> = [pg.Param.text(id)]
+    let res = try conn.query(SQL_SELECT_BY_ID, params.view_of(), 3, .Auto)
+    match res {
+        .Ok(qr) => {
+            if qr.rows.is_empty() {
+                .None
+            } else {
+                .Some(decode_disbursement_row(qr.rows[0].view_of())?)
+            }
+        }
+        .Err(e) => {
+            healthy = false
+            let err = classify_pg_error(e)
+            let err_text = "$err"
+            std.Log.error("failed to query disbursement by id", [.Str("error", err_text)])
+            fail err
+        }
+    }
+}
+
+/// Production DI layer binding DisbursementStore to PostgreSQL.
+pub layer DisbursementStore.Postgres(inner: std.sync.Shared<std.sync.Mutex<PgPoolState>>): DisbursementStore
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    fn create_or_get(move cmd: CreateCommand, id: str) -> CreateOutcome fails { StoreError } {
+        let p = PgPool { inner: inner.share() }
+        defer p.release()
+        pg_create_or_get(p, move cmd, id)?
+    }
+    fn get_by_id(id: str) -> Option<Disbursement> fails { StoreError } {
+        let p = PgPool { inner: inner.share() }
+        defer p.release()
+        pg_get_by_id(p, id)?
+    }
+}
+
+/// Executes pending SQL migrations from `migrations_dir` under a PostgreSQL advisory lock.
+pub fn run_migrations(
+    pg_cfg: pg.Config,
+    migrations_dir: str,
+) -> u64
+needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+fails { StoreError } {
+    let conn = pg.connect(pg_cfg) catch {
+        e => fail classify_pg_error(e)
+    }
+    defer conn.close()
+
+    let lock_res = try conn.query("SELECT pg_advisory_lock($1)", [pg.Param.text("$MIGRATION_ADVISORY_LOCK_ID")], 0, .None)
+    match lock_res {
+        .Ok(_) => {}
+        .Err(e) => fail classify_pg_error(e)
+    }
+    defer {
+        let _ = try conn.query("SELECT pg_advisory_unlock($1)", [pg.Param.text("$MIGRATION_ADVISORY_LOCK_ID")], 0, .None)
+    }
+
+    let bootstrap_res = try conn.simple_query(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version VARCHAR(128) PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
+    )
+    match bootstrap_res {
+        .Ok(_) => {}
+        .Err(e) => fail classify_pg_error(e)
+    }
+
+    let entries = std.sys.Fs.list(migrations_dir) catch {
+        e => fail StoreError.Internal("failed to list migrations directory '$migrations_dir': $e")
+    }
+    let sql_files: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".sql") {
+            sql_files.push(entry.name.clone())
+        }
+    }
+    sql_files.sort()
+
+    let applied_count: u64 = 0
+    for version in sql_files {
+        let check_res = try conn.query("SELECT 1 FROM schema_migrations WHERE version = $1", [pg.Param.text(version)], 0, .None)
+        let already_applied = match check_res {
+            .Ok(qr) => !qr.rows.is_empty()
+            .Err(e) => fail classify_pg_error(e)
+        }
+        if already_applied {
+            continue
+        }
+
+        let path = std.path.join(migrations_dir, version)
+        let sql_text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail StoreError.Internal("failed to read migration '$path' (I/O error)")
+            std.Malformed { .. } => fail StoreError.Internal("migration '$path' is not valid UTF-8")
+        }
+
+        std.Log.info("applying database migration", [.Str("version", version)])
+        let begin_res = try conn.simple_query("BEGIN")
+        match begin_res {
+            .Ok(_) => {}
+            .Err(e) => fail classify_pg_error(e)
+        }
+        let exec_res = try conn.simple_query(sql_text)
+        match exec_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = rollback_quiet(mut conn)
+                fail classify_pg_error(e)
+            }
+        }
+        let rec_res = try conn.query("INSERT INTO schema_migrations (version) VALUES ($1)", [pg.Param.text(version)], 0, .None)
+        match rec_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = rollback_quiet(mut conn)
+                fail classify_pg_error(e)
+            }
+        }
+        let commit_res = try conn.simple_query("COMMIT")
+        match commit_res {
+            .Ok(_) => applied_count += 1
+            .Err(e) => {
+                let _ = rollback_quiet(mut conn)
+                fail classify_pg_error(e)
+            }
+        }
+    }
+
+    applied_count
+}
