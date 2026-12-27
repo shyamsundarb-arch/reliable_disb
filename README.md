@@ -92,9 +92,11 @@ blood test --skip-tag integration
 
 Run **PostgreSQL + HTTP integration tests**:
 
-- Live HTTP endpoint matrix (`202`, identical `200`, amount/beneficiary `409`, validation `400`, unknown `404`, status `GET`, and `200` on DB-backed restart).
-- 20 concurrent identical `DisbursementStore.create_or_get` calls over real PostgreSQL transactions → exactly one persisted row (`1 × 202`, `19 × 200`, no in-memory lock).
-- Controlled database outage → `503 database_unavailable` with no leaked credentials.
+- Live HTTP endpoint matrix (`202`, identical `200`, amount/beneficiary `409`, validation `400`, unknown `404`, `Location` header contract, status `GET`, and `200` on DB-backed restart).
+- 20 concurrent identical `POST /api/disbursements` HTTP requests over real sockets and PostgreSQL transactions across repeated runs → exactly one persisted row (`1 × 202`, `19 × 200`, identical operation ID, no in-memory lock).
+- Ambiguous `COMMIT` fault-injection tests (connection loss during `COMMIT` and `COMMIT` SQL failure) → uncertain connection discarded, outcome reconciled by business key without creating duplicates.
+- Connection-pool resilience tests (server-side terminated connections replaced, bounded pool exhaustion returns controlled `503` and recovers without restart).
+- Duplicate JSON property validation (`400 validation_failed` over HTTP) and controlled database outage (`503 database_unavailable` with no leaked credentials).
 
 ```sh
 blood test --tag integration
@@ -146,7 +148,7 @@ curl -i -X POST http://127.0.0.1:8080/api/disbursements \
   }'
 ```
 
-- **202 Accepted** (new operation): includes `Location: /api/disbursements/{id}` and body:
+- **202 Accepted** (new operation): includes `Location: /api/disbursements/{id}`, `Content-Type: application/json`, and body:
   ```json
   {
     "id": "b6d9f13e-...",
@@ -160,10 +162,10 @@ curl -i -X POST http://127.0.0.1:8080/api/disbursements \
     "updatedAt": "2026-12-26T17:00:00Z"
   }
   ```
-- **200 OK** (identical retry with same loan, tranche, amount, and beneficiary): returns the exact same `id` and record.
-- **409 Conflict** (same loan and tranche, different amount or beneficiary): returns structured `ErrorResponse` with `code: "idempotency_conflict"`.
-- **400 Bad Request** (missing/invalid fields, malformed JSON, non-positive or >2 decimal places amount).
-- **503 Service Unavailable** (PostgreSQL unreachable or pool exhausted — never leaks credentials or SQL details).
+- **200 OK** (identical retry with same loan, tranche, amount, and beneficiary): includes `Location: /api/disbursements/{id}` and returns the exact same `id` and persisted operation.
+- **409 Conflict** (same loan and tranche, different amount or beneficiary): returns structured `ErrorResponse` with `code: "idempotency_conflict"` (no `Location` header).
+- **400 Bad Request** (missing/invalid fields, duplicate JSON properties, malformed JSON, non-positive or >2 decimal places amount): returns structured `ErrorResponse` with `code: "validation_failed"` (no `Location` header).
+- **503 Service Unavailable** (PostgreSQL unreachable or pool exhausted — never leaks credentials or SQL details, no `Location` header).
 
 Note: `amount` is accepted as either a JSON number (`1250.50`) or a decimal string (`"1250.50"`), and parsed directly from raw JSON bytes into exact fixed-point `decimal.Decimal` — never through binary `f64`.
 
@@ -173,8 +175,8 @@ Note: `amount` is accepted as either a JSON number (`1250.50`) or a decimal stri
 curl -i http://127.0.0.1:8080/api/disbursements/<id>
 ```
 
-- **200 OK**: returns the persisted operation.
-- **404 Not Found**: unknown or non-UUID identifier.
+- **200 OK**: returns the persisted operation with `Location: /api/disbursements/{id}` and `Content-Type: application/json`.
+- **404 Not Found**: unknown or non-UUID identifier (no `Location` header).
 
 ### `GET /health`
 

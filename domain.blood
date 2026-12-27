@@ -236,9 +236,20 @@ pub fn parse_money_amount(raw: str) -> Result<decimal.Decimal, str> {
     .Ok(rescaled)
 }
 
+fn contains_key(keys: [str], needle: str) -> bool {
+    for k in keys {
+        if k == needle {
+            return true
+        }
+    }
+    false
+}
+
 /// Parses and validates a POST /api/disbursements JSON request body.
 /// Accepts `amount` as either a JSON number (e.g. 1000.50) or a decimal string (e.g. "1000.50"),
 /// decoding directly into exact decimal.Decimal without floating-point loss.
+/// Rejects any duplicate JSON property (including escaped spellings of the same key)
+/// so ambiguous payloads cannot be interpreted differently by downstream parsers.
 pub fn parse_create_request(body: [u8]) -> Result<CreateCommand, Vec<FieldError>> {
     if body.len() == 0 {
         return .Err([FieldError { field: "body", message: "Request body is required and must be valid JSON." }])
@@ -257,6 +268,7 @@ pub fn parse_create_request(body: [u8]) -> Result<CreateCommand, Vec<FieldError>
     let beneficiary_opt: Option<str> = .None
     let amount_raw: Option<str> = .None
     let errors: Vec<FieldError> = []
+    let seen_keys: Vec<str> = []
     let saw_malformed = false
 
     loop {
@@ -267,6 +279,11 @@ pub fn parse_create_request(body: [u8]) -> Result<CreateCommand, Vec<FieldError>
             }
         }
         let .Some(field) = next else { break }
+        let key = field.key_str() catch { std.json.Bad => { saw_malformed = true; break } }
+        if contains_key(seen_keys.view_of(), key) {
+            return .Err([FieldError { field: key.clone(), message: "Duplicate JSON property '$key' is not allowed." }])
+        }
+        seen_keys.push(key.clone())
         if field.key_eq("loanApplicationNumber") {
             let k = field.value.kind() catch { std.json.Bad => { saw_malformed = true; break } }
             if k == .Str {

@@ -70,10 +70,34 @@ pub fn PgPool.close(move p: PgPool) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
+/// Opens a fresh PostgreSQL connection for an already reserved pool slot.
+/// On failure the slot is discarded so the pool never leaks capacity.
+fn connect_for_ticket(
+    p: PgPool,
+    move ticket: pool.LeaseTicket,
+    cfg: pg.Config,
+) -> (pg.Conn, pool.LeaseTicket)
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+fails { StoreError } {
+    let conn = pg.connect(cfg) catch {
+        e => {
+            std.sync.Shared.with_mutex(p.inner) { mut state =>
+                state.pool.discard(move ticket)
+            }
+            let err_text = "$e"
+            fail StoreError.Unavailable("failed to establish postgres connection: $err_text")
+        }
+    }
+    (move conn, move ticket)
+}
+
+/// Acquires a healthy connection, replacing stale idle connections and retrying
+/// transient connect failures within the configured connect timeout.
+/// Pool metadata is never locked across TCP I/O.
 fn acquire_conn(
     p: PgPool,
 ) -> (pg.Conn, pool.LeaseTicket)
-needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
 fails { StoreError } {
     let (cfg, timeout_ms) = std.sync.Shared.with_mutex(p.inner) { state =>
         let t = if state.config.connect_timeout_ms > 0 { state.config.connect_timeout_ms } else { 5000 }
@@ -87,32 +111,41 @@ fails { StoreError } {
             try state.pool.acquire(now_ns)
         }
         match outcome {
-            .Ok(.Reused { value, ticket }) => {
-                if value.is_closed() || value.tx_status() != .Idle {
-                    // Replace stale connection cleanly outside the mutex.
+            .Ok(.Reused { value: reused, ticket }) => {
+                let value = reused
+                // Validate before reuse: a server-side restart or terminated backend
+                // is not always visible via `is_closed()` alone.
+                if value.is_closed() || value.tx_status() != .Idle || !value.check_idle() {
+                    std.Log.warn("discarding stale pooled postgres connection", [])
                     value.close()
-                    let fresh = pg.connect(cfg) catch {
-                        e => {
-                            std.sync.Shared.with_mutex(p.inner) { mut state =>
-                                state.pool.discard(move ticket)
+                    let adopted: Result<(pg.Conn, pool.LeaseTicket), StoreError> =
+                        try connect_for_ticket(p, move ticket, cfg)
+                    match adopted {
+                        .Ok(pair) => return pair
+                        .Err(_) => {
+                            if std.sys.Clock.now() >= deadline_ns {
+                                fail StoreError.Unavailable("database unavailable while replacing stale connection")
                             }
-                            fail classify_pg_error(e)
+                            std.sys.Clock.sleep(std.time.millis(10))
+                            continue
                         }
                     }
-                    return (move fresh, move ticket)
                 }
                 return (move value, move ticket)
             }
             .Ok(.Create { ticket }) => {
-                let conn = pg.connect(cfg) catch {
-                    e => {
-                        std.sync.Shared.with_mutex(p.inner) { mut state =>
-                            state.pool.discard(move ticket)
+                let adopted: Result<(pg.Conn, pool.LeaseTicket), StoreError> =
+                    try connect_for_ticket(p, move ticket, cfg)
+                match adopted {
+                    .Ok(pair) => return pair
+                    .Err(_) => {
+                        if std.sys.Clock.now() >= deadline_ns {
+                            fail StoreError.Unavailable("database unavailable while creating connection")
                         }
-                        fail classify_pg_error(e)
+                        std.sys.Clock.sleep(std.time.millis(10))
+                        continue
                     }
                 }
-                return (move conn, move ticket)
             }
             .Err(.Full) => {
                 if std.sys.Clock.now() >= deadline_ns {
@@ -134,7 +167,8 @@ fn release_conn(
     healthy: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
-    let usable = healthy && !conn.is_closed() && conn.tx_status() == .Idle
+    let idle_ok = check_idle_conn(mut conn)
+    let usable = healthy && idle_ok
     let evicted = std.sync.Shared.with_mutex(p.inner) { mut state =>
         state.pool.release_if_healthy(move ticket, move conn, usable, now_ns)
     }
@@ -142,6 +176,14 @@ fn release_conn(
         .Some(stale) => stale.close()
         .None => {}
     }
+}
+
+/// Probes an idle connection for server-side closure without consuming it.
+fn check_idle_conn(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if conn.is_closed() || conn.tx_status() != .Idle {
+        return false
+    }
+    conn.check_idle()
 }
 
 fn classify_pg_error(e: pg.Error) -> StoreError {
@@ -230,9 +272,171 @@ fn rollback_quiet(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll }
     }
 }
 
+/// Result of one INSERT/COMMIT attempt on a single leased connection.
+/// `Reconcile(context, retry_if_absent)` defers resolution to a fresh connection
+/// so an uncertain transaction state is never reused.
+enum InsertPhase {
+    Committed(Disbursement)
+    Reconcile(str, bool)
+    Failed(StoreError)
+}
+
+/// Executes BEGIN -> INSERT -> COMMIT on one leased connection.
+/// Returns `(connection_healthy, phase)`: `false` guarantees the caller evicts
+/// and closes the connection instead of returning it to the healthy pool.
+fn run_insert_transaction(
+    mut conn: pg.Conn,
+    cmd: CreateCommand,
+    id: str,
+    amount_str: str,
+) -> (bool, InsertPhase)
+needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let begin_res = try conn.simple_query("BEGIN")
+    match begin_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            let err = classify_pg_error(e)
+            let err_text = "$err"
+            std.Log.error("failed to begin transaction", [.Str("error", err_text)])
+            return (false, .Failed(err))
+        }
+    }
+
+    let params: Vec<pg.Param> = [
+        pg.Param.text(id)
+        pg.Param.text(cmd.loan_application_number)
+        pg.Param.text(cmd.tranche_id)
+        pg.Param.text(amount_str)
+        pg.Param.text(cmd.beneficiary_id)
+        pg.Param.text(DisbursementStatus.Queued.as_str())
+    ]
+
+    let insert_res = try conn.query(SQL_INSERT_DISBURSEMENT, params.view_of(), 1, .Auto)
+    match insert_res {
+        .Ok(qr) => {
+            let commit_res = try conn.simple_query("COMMIT")
+            match commit_res {
+                .Ok(_) => {
+                    // COMMIT is definitive; only decoding the INSERT RETURNING payload is uncertain.
+                    // The connection is healthy, but the committed operation must be recovered by key.
+                    if qr.rows.is_empty() {
+                        std.Log.error("INSERT RETURNING had no rows after successful COMMIT", [.Str("id", id)])
+                        return (true, .Reconcile("response_decode_failure", false))
+                    }
+                    let decoded = decode_disbursement_row(qr.rows[0].view_of()) catch {
+                        e => {
+                            let err_text = "$e"
+                            std.Log.error(
+                                "failed to decode INSERT RETURNING row after successful COMMIT",
+                                [.Str("error", err_text), .Str("id", id)],
+                            )
+                            return (true, .Reconcile("response_decode_failure", false))
+                        }
+                    }
+                    return (true, .Committed(decoded))
+                }
+                .Err(e) => {
+                    // Ambiguous COMMIT: the server may have committed before the connection failed.
+                    // Never retry the INSERT on this connection and never return it to the pool.
+                    let err = classify_pg_error(e)
+                    let err_text = "$err"
+                    std.Log.error(
+                        "ambiguous COMMIT outcome; discarding connection and reconciling by business key",
+                        [.Str("error", err_text), .Str("loan", cmd.loan_application_number), .Str("tranche", cmd.tranche_id)],
+                    )
+                    return (false, .Reconcile("ambiguous_commit", false))
+                }
+            }
+        }
+        .Err(pg.Error.Server(se)) => {
+            let rb_ok = rollback_quiet(mut conn)
+            if !rb_ok {
+                std.Log.error("rollback failed after INSERT error; discarding connection", [])
+                return (false, .Failed(.Unavailable("database connection lost during rollback")))
+            }
+            if se.is_unique() && (se.constraint.is_empty() || se.constraint == "uq_disbursements_loan_tranche") {
+                // Clean rollback; resolve the winning row on a fresh connection by business key.
+                return (true, .Reconcile("unique_conflict", true))
+            }
+            let err = classify_pg_error(.Server(se))
+            let err_text = "$err"
+            std.Log.error("disbursement insert failed", [.Str("error", err_text)])
+            return (true, .Failed(err))
+        }
+        .Err(e) => {
+            // Transport/protocol failure during INSERT: the server may have committed
+            // before the reply was lost. Discard the connection and reconcile by key.
+            let err = classify_pg_error(e)
+            let err_text = "$err"
+            std.Log.error(
+                "ambiguous INSERT outcome; discarding connection and reconciling by business key",
+                [.Str("error", err_text), .Str("loan", cmd.loan_application_number), .Str("tranche", cmd.tranche_id)],
+            )
+            return (false, .Reconcile("ambiguous_insert", false))
+        }
+    }
+}
+
+/// Resolves an uncertain or conflicting operation using the authoritative business key
+/// on a fresh connection. Returns `.None` when no committed row exists.
+fn reconcile_by_business_key(
+    p: PgPool,
+    cmd: CreateCommand,
+    id: str,
+    context: str,
+) -> Option<CreateOutcome>
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
+fails { StoreError } {
+    let (conn, ticket) = acquire_conn(p) catch {
+        e => {
+            let err_text = "$e"
+            std.Log.error("unable to acquire connection for commit reconciliation", [.Str("error", err_text), .Str("context", context)])
+            fail StoreError.Unavailable("database unavailable while confirming operation outcome")
+        }
+    }
+    let healthy = true
+    defer release_conn(p, move ticket, move conn, healthy)
+
+    let params: Vec<pg.Param> = [
+        pg.Param.text(cmd.loan_application_number)
+        pg.Param.text(cmd.tranche_id)
+    ]
+    let res = try conn.query(SQL_SELECT_BY_KEY, params.view_of(), 2, .Auto)
+    match res {
+        .Ok(qr) => {
+            if qr.rows.is_empty() {
+                std.Log.warn("business-key reconciliation found no committed operation", [.Str("context", context)])
+                return .None
+            }
+            let existing = decode_disbursement_row(qr.rows[0].view_of()) catch {
+                e => {
+                    healthy = false
+                    let err_text = "$e"
+                    std.Log.error("failed to decode committed operation during reconciliation", [.Str("error", err_text)])
+                    fail StoreError.Internal("failed to decode committed operation")
+                }
+            }
+            if existing.id == id {
+                std.Log.warn("recovered committed operation after uncertain commit", [.Str("id", id), .Str("context", context)])
+                return .Some(.Created(existing))
+            }
+            .Some(classify_duplicate(existing, cmd))
+        }
+        .Err(e) => {
+            healthy = false
+            let err = classify_pg_error(e)
+            let err_text = "$err"
+            std.Log.error("failed to reconcile operation by business key", [.Str("error", err_text), .Str("context", context)])
+            fail err
+        }
+    }
+}
+
 /// Inserts a new disbursement inside an explicit transaction.
 /// Relies strictly on PostgreSQL's UNIQUE (loan_application_number, tranche_id) constraint
 /// — no in-memory lock coordinates concurrent callers.
+/// Ambiguous COMMIT / decode failures are reconciled by business key on a fresh connection;
+/// connections with uncertain transaction state are always evicted from the pool.
 pub fn pg_create_or_get(
     p: PgPool,
     move cmd: CreateCommand,
@@ -240,108 +444,39 @@ pub fn pg_create_or_get(
 ) -> CreateOutcome
 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log }
 fails { StoreError } {
-    let (conn, ticket) = acquire_conn(p)?
-    let healthy = true
-    defer release_conn(p, move ticket, move conn, healthy)
-
     let amount_str = format_money(cmd.amount)
     let attempt: u64 = 0
 
     while (attempt < 2) {
         attempt += 1
+        let (conn, ticket) = acquire_conn(p)?
+        let (healthy, phase) = run_insert_transaction(mut conn, cmd, id, amount_str)
+        release_conn(p, move ticket, move conn, healthy)
 
-        let begin_res = try conn.simple_query("BEGIN")
-        match begin_res {
-            .Ok(_) => {}
-            .Err(e) => {
-                healthy = false
-                let err = classify_pg_error(e)
+        match phase {
+            .Committed(d) => return .Created(d)
+            .Failed(err) => {
                 let err_text = "$err"
-                std.Log.error("failed to begin transaction", [.Str("error", err_text)])
+                std.Log.error("disbursement create failed", [.Str("error", err_text)])
                 fail err
             }
-        }
-
-        let params: Vec<pg.Param> = [
-            pg.Param.text(id)
-            pg.Param.text(cmd.loan_application_number)
-            pg.Param.text(cmd.tranche_id)
-            pg.Param.text(amount_str)
-            pg.Param.text(cmd.beneficiary_id)
-            pg.Param.text(DisbursementStatus.Queued.as_str())
-        ]
-
-        let insert_res = try conn.query(SQL_INSERT_DISBURSEMENT, params.view_of(), 1, .Auto)
-        match insert_res {
-            .Ok(qr) => {
-                let commit_res = try conn.simple_query("COMMIT")
-                match commit_res {
-                    .Ok(_) => {
-                        if qr.rows.is_empty() {
-                            fail StoreError.Internal("INSERT RETURNING returned no rows")
+            .Reconcile(context, retry_if_absent) => {
+                let reconciled = reconcile_by_business_key(p, cmd, id, context)?
+                match reconciled {
+                    .Some(outcome) => return outcome
+                    .None => {
+                        if retry_if_absent && attempt < 2 {
+                            std.Log.warn("unique conflict row vanished before re-read; retrying", [.Str("context", context)])
+                            continue
                         }
-                        let row = decode_disbursement_row(qr.rows[0].view_of())?
-                        return .Created(row)
-                    }
-                    .Err(e) => {
-                        healthy = false
-                        let err = classify_pg_error(e)
-                        let err_text = "$err"
-                        std.Log.error("failed to commit disbursement transaction", [.Str("error", err_text)])
-                        fail err
+                        fail StoreError.Unavailable("unable to confirm disbursement outcome; safe to retry")
                     }
                 }
-            }
-            .Err(pg.Error.Server(se)) => {
-                let rb_ok = rollback_quiet(mut conn)
-                if !rb_ok {
-                    healthy = false
-                }
-                if se.is_unique() && (se.constraint.is_empty() || se.constraint == "uq_disbursements_loan_tranche") {
-                    if !rb_ok {
-                        fail StoreError.Unavailable("database connection lost after unique conflict")
-                    }
-                    let sel_params: Vec<pg.Param> = [
-                        pg.Param.text(cmd.loan_application_number)
-                        pg.Param.text(cmd.tranche_id)
-                    ]
-                    let existing_res = try conn.query(SQL_SELECT_BY_KEY, sel_params.view_of(), 2, .Auto)
-                    match existing_res {
-                        .Ok(eqr) => {
-                            if eqr.rows.is_empty() {
-                                // Extremely unlikely concurrent delete between conflict and read; retry once.
-                                std.Log.warn("unique conflict row vanished before re-read; retrying", [])
-                                continue
-                            }
-                            let existing = decode_disbursement_row(eqr.rows[0].view_of())?
-                            return classify_duplicate(existing, cmd)
-                        }
-                        .Err(e2) => {
-                            healthy = false
-                            let err = classify_pg_error(e2)
-                            let err_text = "$err"
-                            std.Log.error("failed to fetch existing disbursement after unique conflict", [.Str("error", err_text)])
-                            fail err
-                        }
-                    }
-                } else {
-                    let err = classify_pg_error(.Server(se))
-                    let err_text = "$err"
-                    std.Log.error("disbursement insert failed", [.Str("error", err_text)])
-                    fail err
-                }
-            }
-            .Err(e) => {
-                healthy = false
-                let err = classify_pg_error(e)
-                let err_text = "$err"
-                std.Log.error("disbursement insert transport failure", [.Str("error", err_text)])
-                fail err
             }
         }
     }
 
-    fail StoreError.Internal("unable to resolve disbursement uniqueness conflict after retry")
+    fail StoreError.Unavailable("unable to confirm disbursement outcome after retry")
 }
 
 /// Reads a disbursement operation by its UUID identifier.

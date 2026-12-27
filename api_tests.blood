@@ -102,24 +102,32 @@ test "api creates returns 202, duplicate returns 200, conflict returns 409, get 
             target: "/api/disbursements"
             body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-1\",\"trancheId\":\"T-1\",\"amount\":999.99,\"beneficiaryId\":\"BEN-1\"}")
         }
-        assert handle_api_request(diff_amt).status == 409u16
+        let r_diff_amt = handle_api_request(diff_amt)
+        assert r_diff_amt.status == 409u16
+        assert r_diff_amt.header("Location") == .None
 
         let diff_ben = IncomingRequest {
             method: .Post
             target: "/api/disbursements"
             body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-1\",\"trancheId\":\"T-1\",\"amount\":500.25,\"beneficiaryId\":\"BEN-9\"}")
         }
-        assert handle_api_request(diff_ben).status == 409u16
+        let r_diff_ben = handle_api_request(diff_ben)
+        assert r_diff_ben.status == 409u16
+        assert r_diff_ben.header("Location") == .None
 
-        let get_ok = IncomingRequest { method: .Get, target: loc, body: [] }
-        assert handle_api_request(get_ok).status == 200u16
+        let get_ok = IncomingRequest { method: .Get, target: loc.clone(), body: [] }
+        let r_get_ok = handle_api_request(get_ok)
+        assert r_get_ok.status == 200u16
+        assert r_get_ok.header("Location") == .Some(loc.clone())
 
         let get_missing = IncomingRequest {
             method: .Get
             target: "/api/disbursements/00000000-0000-4000-8000-000000000000"
             body: []
         }
-        assert handle_api_request(get_missing).status == 404u16
+        let r_missing = handle_api_request(get_missing)
+        assert r_missing.status == 404u16
+        assert r_missing.header("Location") == .None
 
         let get_bad_id = IncomingRequest {
             method: .Get
@@ -133,7 +141,35 @@ test "api creates returns 202, duplicate returns 200, conflict returns 409, get 
             target: "/api/disbursements"
             body: std.bytes.of_str("{\"trancheId\":\"T-1\",\"amount\":-5,\"beneficiaryId\":\"BEN-1\"}")
         }
-        assert handle_api_request(bad_req).status == 400u16
+        let r_bad = handle_api_request(bad_req)
+        assert r_bad.status == 400u16
+        assert r_bad.header("Location") == .None
+    }
+}
+
+test "api rejects duplicate JSON properties with 400 and does not persist" {
+    let store = new_fake_store()
+    defer std.sync.Shared.release_mutex(move store)
+
+    provide { FakeStore(store), std.sys.Random.Live, std.Log.Null } {
+        let dup = IncomingRequest {
+            method: .Post
+            target: "/api/disbursements"
+            body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-DUP\",\"trancheId\":\"T-1\",\"amount\":10.00,\"amount\":99.00,\"beneficiaryId\":\"BEN-1\"}")
+        }
+        let r1 = handle_api_request(dup)
+        assert r1.status == 400u16
+        let b1 = body_text(r1)
+        assert b1.contains("\"code\":\"validation_failed\"")
+        assert b1.contains("\"field\":\"amount\"")
+
+        // The rejected request must not have written any state.
+        let valid = IncomingRequest {
+            method: .Post
+            target: "/api/disbursements"
+            body: std.bytes.of_str("{\"loanApplicationNumber\":\"LN-DUP\",\"trancheId\":\"T-1\",\"amount\":10.00,\"beneficiaryId\":\"BEN-1\"}")
+        }
+        assert handle_api_request(valid).status == 202u16
     }
 }
 
@@ -149,6 +185,7 @@ test "api maps database unavailable to 503 without leaking internal details" {
         }
         let resp = handle_api_request(req)
         assert resp.status == 503u16
+        assert resp.header("Location") == .None
         let body = body_text(resp)
         assert body.contains("\"code\":\"database_unavailable\"")
         assert !body.contains("supersecret")

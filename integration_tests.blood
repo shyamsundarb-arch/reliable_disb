@@ -53,6 +53,13 @@ needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
+fn reply_header_opt(r: http.Reply, name: str) -> Option<str> {
+    match try http.reply_header(r, name) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
 fn reply_body_str(r: http.Reply) -> str {
     std.text.from_utf8_slice(r.body) catch { std.Malformed => "<non-utf8 response body>" }
 }
@@ -61,6 +68,19 @@ fn extract_json_id(body: str) -> str {
     let cur = std.json.Cursor.new(std.bytes.of_str(body).view_of())
     let id_cur = cur.field("id") catch { std.json.Bad => return "<missing id>" }
     id_cur.as_str() catch { std.json.Bad => "<non-string id>" }
+}
+
+/// Performs one real HTTP POST and returns (status, operation id); status 0 means transport failure.
+fn http_post_summary(port: u16, body: str) -> (u16, str)
+needs { std.sys.Net } {
+    let rr: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", body)
+    match rr {
+        .Some(r) => {
+            let status = r.status
+            (status, extract_json_id(reply_body_str(r)))
+        }
+        .None => (0u16, "")
+    }
 }
 
 fn count_rows_for_loan(pg_cfg: pg.Config, loan: str) -> i64
@@ -100,6 +120,52 @@ needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, s
     }
 }
 
+fn exec_ddl(pg_cfg: pg.Config, sql: str) -> i64
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+fails { pg.Error } {
+    let conn = pg.connect(pg_cfg)?
+    defer conn.close()
+    let results = conn.simple_query(sql)?
+    results.len().to_i64()
+}
+
+/// Installs a DEFERRABLE INITIALLY DEFERRED constraint trigger that fires at COMMIT time,
+/// scoped strictly to one test loan. `kill_connection` terminates the backend mid-COMMIT;
+/// otherwise COMMIT raises SQLSTATE 57P01.
+fn install_fault_trigger(
+    pg_cfg: pg.Config,
+    suffix: str,
+    loan: str,
+    kill_connection: bool,
+)
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+fails { pg.Error } {
+    let action = if kill_connection {
+        "PERFORM pg_terminate_backend(pg_backend_pid());"
+    } else {
+        "RAISE EXCEPTION 'injected commit failure' USING ERRCODE = '57P01';"
+    }
+    // Blood's `$$` emits a single `$`, so `$$fn$$` becomes PostgreSQL's `$fn$` tag.
+    let fn_sql = "CREATE OR REPLACE FUNCTION rd_fault_fn_$suffix() RETURNS trigger LANGUAGE plpgsql AS $$fn$$ BEGIN IF NEW.loan_application_number = '$loan' THEN $action END IF; RETURN NULL; END $$fn$$"
+    let trg_sql = "CREATE CONSTRAINT TRIGGER rd_fault_trg_$suffix AFTER INSERT ON disbursements DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION rd_fault_fn_$suffix()"
+    let _ = exec_ddl(pg_cfg, fn_sql)?
+    let _ = exec_ddl(pg_cfg, trg_sql)?
+}
+
+fn drop_fault_trigger(pg_cfg: pg.Config, suffix: str)
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let r1: Result<i64, pg.Error> = try exec_ddl(pg_cfg, "DROP TRIGGER IF EXISTS rd_fault_trg_$suffix ON disbursements")
+    let r2: Result<i64, pg.Error> = try exec_ddl(pg_cfg, "DROP FUNCTION IF EXISTS rd_fault_fn_$suffix()")
+    match r1 {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    match r2 {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
 @tag("integration")
 test "postgres integration: endpoint matrix and app restart" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
@@ -132,26 +198,28 @@ test "postgres integration: endpoint matrix and app restart" {
                     let body_new = reply_body_str(r_new)
                     let op_id = extract_json_id(body_new)
                     if !is_valid_uuid(op_id) || !body_new.contains("\"status\":\"Queued\"") { break () }
+                    let expected_loc = "/api/disbursements/$op_id"
+                    if reply_header_opt(r_new, "Location") != .Some(expected_loc.clone()) { break () }
 
                     let r_dup = send_raw_http(port, "POST", "/api/disbursements", payload) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
-                    if r_dup.status != 200u16 || extract_json_id(reply_body_str(r_dup)) != op_id { break () }
+                    if r_dup.status != 200u16 || extract_json_id(reply_body_str(r_dup)) != op_id || reply_header_opt(r_dup, "Location") != .Some(expected_loc) { break () }
 
                     let diff_amt = "{\"loanApplicationNumber\":\"$loan_main\",\"trancheId\":\"T-1\",\"amount\":1500.76,\"beneficiaryId\":\"BEN-100\"}"
                     let r_amt = send_raw_http(port, "POST", "/api/disbursements", diff_amt) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
-                    if r_amt.status != 409u16 { break () }
+                    if r_amt.status != 409u16 || reply_header_opt(r_amt, "Location") != .None { break () }
 
                     let diff_ben = "{\"loanApplicationNumber\":\"$loan_main\",\"trancheId\":\"T-1\",\"amount\":1500.75,\"beneficiaryId\":\"BEN-999\"}"
                     let r_ben = send_raw_http(port, "POST", "/api/disbursements", diff_ben) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
                     if r_ben.status != 409u16 { break () }
 
                     let r_missing = send_raw_http(port, "POST", "/api/disbursements", "{\"trancheId\":\"T-1\",\"amount\":10.00,\"beneficiaryId\":\"BEN-1\"}") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
-                    if r_missing.status != 400u16 { break () }
+                    if r_missing.status != 400u16 || reply_header_opt(r_missing, "Location") != .None { break () }
 
                     let r_bad_amt = send_raw_http(port, "POST", "/api/disbursements", "{\"loanApplicationNumber\":\"LN-BAD\",\"trancheId\":\"T-1\",\"amount\":0,\"beneficiaryId\":\"BEN-1\"}") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
                     if r_bad_amt.status != 400u16 { break () }
 
                     let r_unknown = send_raw_http(port, "GET", "/api/disbursements/00000000-0000-4000-8000-000000000000", "") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
-                    if r_unknown.status != 404u16 { break () }
+                    if r_unknown.status != 404u16 || reply_header_opt(r_unknown, "Location") != .None { break () }
 
                     let r_get = send_raw_http(port, "GET", "/api/disbursements/$op_id", "") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
                     if r_get.status != 200u16 || extract_json_id(reply_body_str(r_get)) != op_id { break () }
@@ -283,6 +351,84 @@ test "postgres integration: 20 concurrent identical requests yield one persisted
 }
 
 @tag("integration")
+test "http integration: 20 concurrent POSTs yield one operation across repeated runs" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let pool = PgPool.new(pg_cfg, 20)?
+        defer pool.close()
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let srv_pool = pool.share()
+
+        scope {
+            let client_task = fork {
+                wait_for_server(port)
+                let run: u64 = 0
+                while (run < 3) {
+                    let uuid_res: Option<str> = try generate_uuid_v4()
+                    let .Some(uuid) = uuid_res else { assert false }
+                    let suffix = uuid[0..8].clone()
+                    let loan = "LN-HTTP-$run-$suffix"
+                    let payload = "{\"loanApplicationNumber\":\"$loan\",\"trancheId\":\"T-HTTP\",\"amount\":2500.75,\"beneficiaryId\":\"BEN-HTTP\"}"
+
+                    // Barrier releases all 20 real HTTP clients at the same instant.
+                    let barrier = std.sync.Barrier.new(20)
+                    let results = std.tasks.for_n_bounded(20, 20) { _ =>
+                        let _ = barrier.wait()
+                        http_post_summary(port, payload)
+                    }
+
+                    let created: u64 = 0
+                    let duplicate: u64 = 0
+                    let unexpected: u64 = 0
+                    let op_id = ""
+                    let i: u64 = 0
+                    while (i < results.len()) {
+                        let item = results[i].clone()
+                        let status = item.0
+                        let id = item.1.clone()
+                        if status == 202u16 {
+                            created += 1
+                        } else if status == 200u16 {
+                            duplicate += 1
+                        } else {
+                            unexpected += 1
+                        }
+                        if op_id == "" {
+                            op_id = id
+                        } else {
+                            assert id == op_id
+                        }
+                        i += 1
+                    }
+
+                    assert unexpected == 0
+                    assert created == 1
+                    assert duplicate == 19
+                    assert is_valid_uuid(op_id)
+                    let row_count: Option<i64> = try count_rows_for_loan(pg_cfg, loan)
+                    match row_count {
+                        .Some(n) => { assert n == 1 }
+                        .None => { assert false }
+                    }
+                    cleanup_loan(pg_cfg, loan)
+                    run += 1
+                }
+                stop.store(true, .Release)
+            }
+            serve_until(listener, stop, srv_pool, 20, 64, 65536)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move client_task)
+        }
+        srv_pool.release()
+    }
+}
+
+@tag("integration")
 test "database temporarily unavailable returns controlled 503" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
         let dead_cfg = pg.Config {
@@ -331,5 +477,355 @@ test "database temporarily unavailable returns controlled 503" {
         }
         srv_pool.release()
         assert got_503.load(.Acquire)
+    }
+}
+
+@tag("integration")
+test "fault injection: connection loss during COMMIT is reconciled with no duplicate" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan = "LN-FAULT-$suffix"
+        defer cleanup_loan(pg_cfg, loan)
+        defer drop_fault_trigger(pg_cfg, suffix)
+
+        // Pool capacity 1 proves the uncertain connection is evicted before reconciliation.
+        let pool = PgPool.new(pg_cfg, 1)?
+        defer pool.close()
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let srv_pool = pool.share()
+        let ok_flag = std.sync.Atomic.new(false)
+        let s1 = std.sync.Atomic.new(0u64)
+        let s2 = std.sync.Atomic.new(0u64)
+        let s3 = std.sync.Atomic.new(0u64)
+
+        scope {
+            let client_task = fork {
+                wait_for_server(port)
+                let setup: Option<()> = try install_fault_trigger(pg_cfg, suffix, loan, true)
+                match setup {
+                    .Some(_) => {
+                        let payload = "{\"loanApplicationNumber\":\"$loan\",\"trancheId\":\"T-FAULT\",\"amount\":314.15,\"beneficiaryId\":\"BEN-FAULT\"}"
+                        let r1: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", payload)
+                        match r1 {
+                            .Some(r) => {
+                                let status = r.status
+                                s1.store(status.to_u64(), .Release)
+                                let body = reply_body_str(r)
+                                if status == 503u16 && body.contains("\"code\":\"database_unavailable\"") {
+                                    drop_fault_trigger(pg_cfg, suffix)
+                                    let r2: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", payload)
+                                    match r2 {
+                                        .Some(r_ok) => {
+                                            let st = r_ok.status
+                                            s2.store(st.to_u64(), .Release)
+                                            let id = extract_json_id(reply_body_str(r_ok))
+                                            if st == 202u16 && is_valid_uuid(id) {
+                                                let r3: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", payload)
+                                                match r3 {
+                                                    .Some(r_dup) => {
+                                                        s3.store(r_dup.status.to_u64(), .Release)
+                                                        if r_dup.status == 200u16 && extract_json_id(reply_body_str(r_dup)) == id {
+                                                            ok_flag.store(true, .Release)
+                                                        }
+                                                    }
+                                                    .None => {}
+                                                }
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                stop.store(true, .Release)
+            }
+            serve_until(listener, stop, srv_pool, 2, 8, 65536)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move client_task)
+        }
+        srv_pool.release()
+        assert s1.load(.Acquire) == 503
+        assert s2.load(.Acquire) == 202
+        assert s3.load(.Acquire) == 200
+        assert ok_flag.load(.Acquire)
+        assert count_rows_for_loan(pg_cfg, loan)? == 1
+    }
+}
+
+@tag("integration")
+test "fault injection: COMMIT SQL failure is reconciled with no duplicate" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan = "LN-COMMIT-ERR-$suffix"
+        defer cleanup_loan(pg_cfg, loan)
+        defer drop_fault_trigger(pg_cfg, suffix)
+
+        let pool = PgPool.new(pg_cfg, 1)?
+        defer pool.close()
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let srv_pool = pool.share()
+        let s1 = std.sync.Atomic.new(0u64)
+        let s2 = std.sync.Atomic.new(0u64)
+
+        scope {
+            let client_task = fork {
+                wait_for_server(port)
+                let setup: Option<()> = try install_fault_trigger(pg_cfg, suffix, loan, false)
+                match setup {
+                    .Some(_) => {
+                        let payload = "{\"loanApplicationNumber\":\"$loan\",\"trancheId\":\"T-ERR\",\"amount\":88.40,\"beneficiaryId\":\"BEN-ERR\"}"
+                        let r1: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", payload)
+                        match r1 {
+                            .Some(r) => {
+                                s1.store(r.status.to_u64(), .Release)
+                                let body = reply_body_str(r)
+                                if r.status == 503u16 && body.contains("\"code\":\"database_unavailable\"") {
+                                    drop_fault_trigger(pg_cfg, suffix)
+                                    let r2: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", payload)
+                                    match r2 {
+                                        .Some(r_ok) => {
+                                            s2.store(r_ok.status.to_u64(), .Release)
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                stop.store(true, .Release)
+            }
+            serve_until(listener, stop, srv_pool, 2, 8, 65536)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move client_task)
+        }
+        srv_pool.release()
+        assert s1.load(.Acquire) == 503
+        assert s2.load(.Acquire) == 202
+        assert count_rows_for_loan(pg_cfg, loan)? == 1
+    }
+}
+
+@tag("integration")
+test "reconciliation: committed operations are recovered by business key" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan = "LN-REC-$suffix"
+        defer cleanup_loan(pg_cfg, loan)
+
+        let pool = PgPool.new(pg_cfg, 2)?
+        defer pool.close()
+
+        let cmd = CreateCommand {
+            loan_application_number: loan.clone()
+            tranche_id: "T-REC"
+            amount: decimal.Decimal.from_i64(9900)
+            beneficiary_id: "BEN-REC"
+        }
+        let id = generate_uuid_v4()?
+        let created = pg_create_or_get(pool, cmd.clone(), id)?
+        let .Created(record) = created else { assert false }
+        assert record.id == id
+
+        // Same id: simulates recovery after decode failure / ambiguous COMMIT that actually succeeded.
+        let same_id = reconcile_by_business_key(pool, cmd, id, "test_decode_failure")?
+        match same_id {
+            .Some(.Created(d)) => { assert d.id == id }
+            .Some(_) => { assert false }
+            .None => { assert false }
+        }
+
+        // Different id: existing committed operation classified as identical retry.
+        let other_id = generate_uuid_v4()?
+        let existing = reconcile_by_business_key(pool, cmd, other_id, "test_ambiguous_commit")?
+        match existing {
+            .Some(.Existing(d)) => { assert d.id == id }
+            .Some(_) => { assert false }
+            .None => { assert false }
+        }
+
+        let conflict_cmd = CreateCommand {
+            loan_application_number: loan.clone()
+            tranche_id: "T-REC"
+            amount: decimal.Decimal.from_i64(100)
+            beneficiary_id: "BEN-REC"
+        }
+        let conflict = reconcile_by_business_key(pool, conflict_cmd, generate_uuid_v4()?, "test_conflict")?
+        match conflict {
+            .Some(.Conflict(_)) => {}
+            .Some(_) => { assert false }
+            .None => { assert false }
+        }
+    }
+}
+
+@tag("integration")
+test "http integration: duplicate JSON property returns 400 validation_failed" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan = "LN-DUP-JSON-$suffix"
+        defer cleanup_loan(pg_cfg, loan)
+
+        let pool = PgPool.new(pg_cfg, 2)?
+        defer pool.close()
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let srv_pool = pool.share()
+        let status = std.sync.Atomic.new(0u64)
+        let body_ok = std.sync.Atomic.new(false)
+
+        scope {
+            let client_task = fork {
+                wait_for_server(port)
+                let payload = "{\"loanApplicationNumber\":\"$loan\",\"trancheId\":\"T-DUP\",\"amount\":10.00,\"amount\":99.00,\"beneficiaryId\":\"BEN-DUP\"}"
+                let r1: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", payload)
+                match r1 {
+                    .Some(r) => {
+                        status.store(r.status.to_u64(), .Release)
+                        let body = reply_body_str(r)
+                        if body.contains("\"code\":\"validation_failed\"") && body.contains("\"field\":\"amount\"") {
+                            body_ok.store(true, .Release)
+                        }
+                    }
+                    .None => {}
+                }
+                stop.store(true, .Release)
+            }
+            serve_until(listener, stop, srv_pool, 2, 8, 65536)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move client_task)
+        }
+        srv_pool.release()
+        assert status.load(.Acquire) == 400
+        assert body_ok.load(.Acquire)
+        assert count_rows_for_loan(pg_cfg, loan)? == 0
+    }
+}
+
+@tag("integration")
+test "pool resilience: server-side terminated connection is replaced on acquire" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan = "LN-POOL-STALE-$suffix"
+        defer cleanup_loan(pg_cfg, loan)
+
+        let pool = PgPool.new(pg_cfg, 1)?
+        defer pool.close()
+
+        // Lease and release a connection, killing its backend while it sits idle in the pool.
+        let (conn, ticket) = acquire_conn(pool)?
+        let pid = conn.backend_pid()
+        let killed: Option<i64> = try exec_ddl(pg_cfg, "SELECT pg_terminate_backend($pid)")
+        match killed {
+            .Some(_) => {}
+            .None => {}
+        }
+        release_conn(pool, move ticket, move conn, true)
+
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let srv_pool = pool.share()
+        let s1 = std.sync.Atomic.new(0u64)
+        let id_ok = std.sync.Atomic.new(false)
+
+        scope {
+            let client_task = fork {
+                wait_for_server(port)
+                let payload = "{\"loanApplicationNumber\":\"$loan\",\"trancheId\":\"T-STALE\",\"amount\":42.50,\"beneficiaryId\":\"BEN-STALE\"}"
+                let r1: Option<http.Reply> = try send_raw_http(port, "POST", "/api/disbursements", payload)
+                match r1 {
+                    .Some(r) => {
+                        s1.store(r.status.to_u64(), .Release)
+                        if r.status == 202u16 && is_valid_uuid(extract_json_id(reply_body_str(r))) {
+                            id_ok.store(true, .Release)
+                        }
+                    }
+                    .None => {}
+                }
+                stop.store(true, .Release)
+            }
+            serve_until(listener, stop, srv_pool, 2, 8, 65536)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move client_task)
+        }
+        srv_pool.release()
+        assert s1.load(.Acquire) == 202
+        assert id_ok.load(.Acquire)
+        assert count_rows_for_loan(pg_cfg, loan)? == 1
+    }
+}
+
+@tag("integration")
+test "pool resilience: bounded exhaustion yields controlled unavailability and recovers" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        // 250ms connect/acquire budget keeps this test fast while proving bounded waiting.
+        let pg_cfg = load_pg_config(250)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan = "LN-POOL-EXH-$suffix"
+        defer cleanup_loan(pg_cfg, loan)
+
+        let pool = PgPool.new(pg_cfg, 1)?
+        defer pool.close()
+
+        let cmd = CreateCommand {
+            loan_application_number: loan.clone()
+            tranche_id: "T-EXH"
+            amount: decimal.Decimal.from_i64(1725)
+            beneficiary_id: "BEN-EXH"
+        }
+        let id = generate_uuid_v4()?
+        let (held_conn, held_ticket) = acquire_conn(pool)?
+
+        let first: Result<CreateOutcome, StoreError> = try pg_create_or_get(pool, cmd.clone(), id)
+        match first {
+            .Err(.Unavailable(_)) => {}
+            .Err(_) => { assert false }
+            .Ok(_) => { assert false }
+        }
+        let cnt0: Option<i64> = try count_rows_for_loan(pg_cfg, loan)
+        assert cnt0 == .Some(0)
+
+        // Releasing the slot restores full pool capacity without restarting anything.
+        release_conn(pool, move held_ticket, move held_conn, true)
+        let recovered = pg_create_or_get(pool, cmd, id)?
+        match recovered {
+            .Created(d) => { assert d.id == id }
+            .Existing(_) => { assert false }
+            .Conflict(_) => { assert false }
+        }
+        assert count_rows_for_loan(pg_cfg, loan)? == 1
     }
 }

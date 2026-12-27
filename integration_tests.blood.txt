@@ -1,0 +1,335 @@
+namespace reliable_disbursement
+
+/// Sends a raw HTTP/1.1 request over loopback TCP and parses the full reply.
+fn send_raw_http(
+    port: u16,
+    method: str,
+    target: str,
+    body: str,
+) -> http.Reply
+needs { std.sys.Net }
+fails { std.sys.IoError, http.BadReply, http.BodyTooLarge } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: http.LOOPBACK }
+        port
+    }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_bytes = std.bytes.of_str(
+        "$method $target HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    )
+    std.sys.Net.send(fd, req_bytes.view_of())?
+
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096)?
+        if n == 0 {
+            break
+        }
+    }
+    http.parse_reply(rx.view_of(), false)?
+}
+
+/// Waits briefly for the ephemeral listener to accept connections (kept outside test bodies).
+fn wait_for_server(port: u16)
+needs { std.sys.Net, std.sys.Clock } {
+    let i: u64 = 0
+    while (i < 50) {
+        let connected: Option<std.os.Fd> = try std.sys.Net.connect(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: http.LOOPBACK }, port },
+            .Some(std.os.Timespec { sec: 0, nsec: 50_000_000 }),
+        )
+        match connected {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+        i += 1
+    }
+}
+
+fn reply_body_str(r: http.Reply) -> str {
+    std.text.from_utf8_slice(r.body) catch { std.Malformed => "<non-utf8 response body>" }
+}
+
+fn extract_json_id(body: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(body).view_of())
+    let id_cur = cur.field("id") catch { std.json.Bad => return "<missing id>" }
+    id_cur.as_str() catch { std.json.Bad => "<non-string id>" }
+}
+
+fn count_rows_for_loan(pg_cfg: pg.Config, loan: str) -> i64
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+fails { pg.Error } {
+    let conn = pg.connect(pg_cfg)?
+    defer conn.close()
+    let qr = conn.query(
+        "SELECT COUNT(*)::bigint FROM disbursements WHERE loan_application_number = $1",
+        [pg.Param.text(loan)],
+        0,
+        .None,
+    )?
+    let .Some(bytes) = qr.rows[0][0] else { return -1 }
+    let s = std.text.from_utf8_slice(bytes.view_of()) catch { Malformed => return -1 }
+    pg.decode_i64(s)?
+}
+
+fn cleanup_loan(pg_cfg: pg.Config, loan: str)
+needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let connected: Option<pg.Conn> = try pg.connect(pg_cfg)
+    match connected {
+        .Some(conn) => {
+            defer conn.close()
+            let res: Result<i64, pg.Error> = try conn.exec(
+                "DELETE FROM disbursements WHERE loan_application_number = $1",
+                [pg.Param.text(loan)],
+                0,
+                .None,
+            )
+            match res {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+@tag("integration")
+test "postgres integration: endpoint matrix and app restart" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan_main = "LN-INT-$suffix"
+        defer cleanup_loan(pg_cfg, loan_main)
+
+        // --- Live HTTP server instance #1 ---
+        let pool = PgPool.new(pg_cfg, 8)?
+        defer pool.close()
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let srv_pool = pool.share()
+
+        let ok_flag = std.sync.Atomic.new(false)
+        let saved_id_box = std.sync.Shared.new_mutex("")
+
+        scope {
+            let client_task = fork {
+                wait_for_server(port)
+                loop {
+                    let payload = "{\"loanApplicationNumber\":\"$loan_main\",\"trancheId\":\"T-1\",\"amount\":1500.75,\"beneficiaryId\":\"BEN-100\"}"
+                    let r_new = send_raw_http(port, "POST", "/api/disbursements", payload) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_new.status != 202u16 { break () }
+                    let body_new = reply_body_str(r_new)
+                    let op_id = extract_json_id(body_new)
+                    if !is_valid_uuid(op_id) || !body_new.contains("\"status\":\"Queued\"") { break () }
+
+                    let r_dup = send_raw_http(port, "POST", "/api/disbursements", payload) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_dup.status != 200u16 || extract_json_id(reply_body_str(r_dup)) != op_id { break () }
+
+                    let diff_amt = "{\"loanApplicationNumber\":\"$loan_main\",\"trancheId\":\"T-1\",\"amount\":1500.76,\"beneficiaryId\":\"BEN-100\"}"
+                    let r_amt = send_raw_http(port, "POST", "/api/disbursements", diff_amt) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_amt.status != 409u16 { break () }
+
+                    let diff_ben = "{\"loanApplicationNumber\":\"$loan_main\",\"trancheId\":\"T-1\",\"amount\":1500.75,\"beneficiaryId\":\"BEN-999\"}"
+                    let r_ben = send_raw_http(port, "POST", "/api/disbursements", diff_ben) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_ben.status != 409u16 { break () }
+
+                    let r_missing = send_raw_http(port, "POST", "/api/disbursements", "{\"trancheId\":\"T-1\",\"amount\":10.00,\"beneficiaryId\":\"BEN-1\"}") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_missing.status != 400u16 { break () }
+
+                    let r_bad_amt = send_raw_http(port, "POST", "/api/disbursements", "{\"loanApplicationNumber\":\"LN-BAD\",\"trancheId\":\"T-1\",\"amount\":0,\"beneficiaryId\":\"BEN-1\"}") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_bad_amt.status != 400u16 { break () }
+
+                    let r_unknown = send_raw_http(port, "GET", "/api/disbursements/00000000-0000-4000-8000-000000000000", "") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_unknown.status != 404u16 { break () }
+
+                    let r_get = send_raw_http(port, "GET", "/api/disbursements/$op_id", "") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                    if r_get.status != 200u16 || extract_json_id(reply_body_str(r_get)) != op_id { break () }
+
+                    std.sync.Shared.with_mutex(saved_id_box) { mut v => { v = op_id } }
+                    ok_flag.store(true, .Release)
+                    break ()
+                }
+                stop.store(true, .Release)
+            }
+            serve_until(listener, stop, srv_pool, 8, 32, 65536)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move client_task)
+        }
+        srv_pool.release()
+
+        let saved_id = std.sync.Shared.with_mutex(saved_id_box) { v => v.clone() }
+        std.sync.Shared.release_mutex(move saved_id_box)
+        assert ok_flag.load(.Acquire)
+        assert is_valid_uuid(saved_id)
+
+        // --- App restart: new server instance reads same DB row ---
+        let restart_ok = std.sync.Atomic.new(false)
+        let saved = saved_id.clone()
+        {
+            let pool2 = PgPool.new(pg_cfg, 4)?
+            defer pool2.close()
+            let listener2 = http.listen_on(http.LOOPBACK, 0)?
+            defer std.sys.Net.close_quiet(move listener2)
+            let port2 = std.sys.Net.local_port(listener2)?
+            let stop2 = std.sync.Atomic.new(false)
+            let srv_pool2 = pool2.share()
+            scope {
+                let client_task = fork {
+                    wait_for_server(port2)
+                    loop {
+                        let r_get = send_raw_http(port2, "GET", "/api/disbursements/$saved", "") catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                        let payload = "{\"loanApplicationNumber\":\"$loan_main\",\"trancheId\":\"T-1\",\"amount\":1500.75,\"beneficiaryId\":\"BEN-100\"}"
+                        let r_dup = send_raw_http(port2, "POST", "/api/disbursements", payload) catch { std.sys.IoError | http.BadReply | http.BodyTooLarge => break () }
+                        if r_get.status == 200u16 && extract_json_id(reply_body_str(r_get)) == saved
+                            && r_dup.status == 200u16 && extract_json_id(reply_body_str(r_dup)) == saved {
+                            restart_ok.store(true, .Release)
+                        }
+                        break ()
+                    }
+                    stop2.store(true, .Release)
+                }
+                serve_until(listener2, stop2, srv_pool2, 4, 16, 65536)
+                stop2.store(true, .Release)
+                std.tasks.Task.join_ok(move client_task)
+            }
+            srv_pool2.release()
+        }
+        assert restart_ok.load(.Acquire)
+        cleanup_loan(pg_cfg, "LN-BAD")
+    }
+}
+
+@tag("integration")
+test "postgres integration: 20 concurrent identical requests yield one persisted row" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let pg_cfg = load_pg_config(5000)?
+        let _ = run_migrations(pg_cfg, "migrations")?
+
+        let suffix = generate_uuid_v4()?[0..8].clone()
+        let loan = "LN-CONC-$suffix"
+        defer cleanup_loan(pg_cfg, loan)
+
+        let pool = PgPool.new(pg_cfg, 20)?
+        defer pool.close()
+        let shared = pool.shared_inner()
+
+        let status_202 = std.sync.Atomic.new(0u64)
+        let status_200 = std.sync.Atomic.new(0u64)
+        let bad_count = std.sync.Atomic.new(0u64)
+
+        // 20 concurrent real PostgreSQL transactions (no in-memory lock).
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            let i: u64 = 0
+            while (i < 20) {
+                let t = fork {
+                    let inner = shared.share()
+                    defer std.sync.Shared.release_mutex_with(move inner) { move state =>
+                        let PgPoolState { config: _, pool: pool_state } = state
+                        let leftover = pool_state.into_idle()
+                        std.Vec.drain_with(move leftover) { move conn => conn.close() }
+                    }
+                    provide { DisbursementStore.Postgres(inner) } {
+                        let cmd = CreateCommand {
+                            loan_application_number: loan.clone()
+                            tranche_id: "T-RACE"
+                            amount: decimal.Decimal.from_i64(4200)
+                            beneficiary_id: "BEN-RACE"
+                        }
+                        let new_id_res: Result<str, std.os.Errno> = try generate_uuid_v4()
+                        match new_id_res {
+                            .Ok(new_id) => {
+                                let res: Result<CreateOutcome, StoreError> = try DisbursementStore.create_or_get(move cmd, new_id)
+                                match res {
+                                    .Ok(.Created(_)) => { let _ = status_202.fetch_add(1, .AcqRel); }
+                                    .Ok(.Existing(_)) => { let _ = status_200.fetch_add(1, .AcqRel); }
+                                    .Ok(.Conflict(_)) => { let _ = bad_count.fetch_add(1, .AcqRel); }
+                                    .Err(_) => { let _ = bad_count.fetch_add(1, .AcqRel); }
+                                }
+                            }
+                            .Err(_) => { let _ = bad_count.fetch_add(1, .AcqRel); }
+                        }
+                    }
+                }
+                tasks.push_linear(move t)
+                i += 1
+            }
+            std.Vec.drain_with(move tasks) { move t =>
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+
+        std.sync.Shared.release_mutex_with(move shared) { move state =>
+            let PgPoolState { config: _, pool: pool_state } = state
+            let leftover = pool_state.into_idle()
+            std.Vec.drain_with(move leftover) { move conn => conn.close() }
+        }
+        assert bad_count.load(.Acquire) == 0
+        assert status_202.load(.Acquire) == 1
+        assert status_200.load(.Acquire) == 19
+        assert count_rows_for_loan(pg_cfg, loan)? == 1
+    }
+}
+
+@tag("integration")
+test "database temporarily unavailable returns controlled 503" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        let dead_cfg = pg.Config {
+            host: "127.0.0.1"
+            port: 1u16
+            user: "nobody"
+            password: "never-exposed-password-marker"
+            database: "unavailable"
+            sslmode: .Disable
+            connect_timeout_ms: 1000
+        }
+
+        let got_503 = std.sync.Atomic.new(false)
+        let pool = PgPool.new(dead_cfg, 2)?
+        defer pool.close()
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let srv_pool = pool.share()
+        scope {
+            let client_task = fork {
+                wait_for_server(port)
+                let rr: Option<http.Reply> = try send_raw_http(
+                    port,
+                    "POST",
+                    "/api/disbursements",
+                    "{\"loanApplicationNumber\":\"LN-DOWN\",\"trancheId\":\"T-1\",\"amount\":10.00,\"beneficiaryId\":\"BEN-1\"}",
+                )
+                match rr {
+                    .Some(r) => {
+                        let body = reply_body_str(r)
+                        if r.status == 503u16
+                            && body.contains("\"code\":\"database_unavailable\"")
+                            && !body.contains("never-exposed-password-marker") {
+                            got_503.store(true, .Release)
+                        }
+                    }
+                    .None => {}
+                }
+                stop.store(true, .Release)
+            }
+            serve_until(listener, stop, srv_pool, 2, 8, 65536)
+            stop.store(true, .Release)
+            std.tasks.Task.join_ok(move client_task)
+        }
+        srv_pool.release()
+        assert got_503.load(.Acquire)
+    }
+}
