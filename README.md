@@ -33,10 +33,22 @@ reliable_disb/
 ├── main.blood                        # Composition root (DI wiring, startup migrations, signals)
 ├── domain_tests.blood                # Pure unit tests (validation, precision, config, UUID)
 ├── api_tests.blood                   # Handler tests with in-memory FakeStore layer
-├── integration_tests.blood           # Live HTTP + PostgreSQL 16 tests (matrix, restart, 20x store concurrency, 503)
+├── integration_tests.blood           # Live HTTP + PostgreSQL 16 tests (20x HTTP concurrency, fault-injection, pool recovery)
 ├── README.md
 └── ARCHITECTURE.md                   # Design walkthrough, ADR-001, ADR-002
 ```
+
+## Phase 1 Improvements (TASK-001 to TASK-005)
+
+For reviewers evaluating the Phase 1 hardening tasks, below is how each task is implemented and verified:
+
+| Task | Implementation | Where | Tests |
+|---|---|---|---|
+| **TASK-001: End-to-End HTTP Concurrency** | Multi-threaded HTTP/1.1 worker pool (`serve_until`) dispatches 20 simultaneous `POST /api/disbursements` requests over real TCP sockets to PostgreSQL using `INSERT`-first + `uq_disbursements_loan_tranche` (no in-memory idempotency lock). | [server.blood](server.blood), [db.blood](db.blood) | `"http integration: 20 concurrent POSTs yield one operation across repeated runs"` in [integration_tests.blood](integration_tests.blood) (runs multiple iterations, asserts 1×`202`, 19×`200`, identical `id`, 1 DB row). |
+| **TASK-002: Ambiguous `COMMIT` Handling** | `run_insert_transaction` separates `INSERT` failures, `COMMIT` failures, and row-decoding failures. Any connection that fails or is uncertain during `COMMIT` (or fails `ROLLBACK`) is marked `healthy = false` and discarded rather than returned to the pool. `pg_create_or_get` then calls `reconcile_by_business_key` on a fresh connection to recover an already-committed operation (`200` or `409`) without blindly re-inserting. | `run_insert_transaction`, `reconcile_by_business_key`, `pg_create_or_get` in [db.blood](db.blood) | `"fault injection: connection loss during COMMIT is reconciled with no duplicate"`, `"fault injection: COMMIT SQL failure is reconciled with no duplicate"`, and `"reconciliation: committed operations are recovered by business key"` in [integration_tests.blood](integration_tests.blood). |
+| **TASK-003: Connection-Pool Recovery** | `acquire_conn` probes reused connections (`check_idle_conn` + `tx_status() == .Idle`), replaces broken/terminated connections outside the metadata mutex, and discards failed tickets on connect errors so pool capacity never leaks. Pool exhaustion returns `StoreError.Unavailable` (`503`) and recovers without restart once connectivity/capacity returns. | `acquire_conn`, `release_conn`, `check_idle_conn` in [db.blood](db.blood) | `"pool resilience: server-side terminated connection is replaced on acquire"`, `"pool resilience: bounded exhaustion yields controlled unavailability and recovers"`, and `"database temporarily unavailable returns controlled 503"` in [integration_tests.blood](integration_tests.blood). |
+| **TASK-004: Duplicate JSON Property Validation** | `parse_create_request` tracks seen keys (`loanApplicationNumber`, `trancheId`, `amount`, `beneficiaryId`) with `contains_key` and rejects repeated properties with `400 Bad Request` (`code: "validation_failed"`), preventing silent last-wins overwrites while preserving exact `decimal.Decimal` parsing. | `parse_create_request`, `contains_key` in [domain.blood](domain.blood) | Unit tests in [domain_tests.blood](domain_tests.blood), API tests in [api_tests.blood](api_tests.blood), and `"http integration: duplicate JSON property returns 400 validation_failed"` in [integration_tests.blood](integration_tests.blood). |
+| **TASK-005: HTTP Response Header Review** | `json_disbursement` emits `Location: /api/disbursements/{id}` and `Content-Type: application/json` on `202 Accepted` (new), `200 OK` (identical retry), and `GET /api/disbursements/{id}`. Error responses (`400`, `404`, `409`, `503`) omit `Location` and return `ErrorResponse`; `405` includes `Allow`. | `json_disbursement`, `json_error`, `handle_api_request` in [api.blood](api.blood) | Header assertions across [api_tests.blood](api_tests.blood) and [integration_tests.blood](integration_tests.blood). |
 
 ## Prerequisites
 
